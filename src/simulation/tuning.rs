@@ -3,22 +3,19 @@ use crate::config::EvolvedHeuristicConfig;
 use chrono::Datelike;
 use std::collections::HashMap;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn lower_current_thread_priority() {
     unsafe {
-        // Set nice value to 19 (lowest standard nice priority)
+        // Set nice value to 19 (lowest standard nice priority for this thread on Linux)
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
 
-        // On Linux, set scheduling policy to SCHED_IDLE (absolute lowest priority class)
-        #[cfg(target_os = "linux")]
-        {
-            let param = libc::sched_param { sched_priority: 0 };
-            let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-        }
+        // Set scheduling policy to SCHED_IDLE (absolute lowest priority class)
+        let param = libc::sched_param { sched_priority: 0 };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn lower_current_thread_priority() {}
 
 pub struct SimpleRng {
@@ -40,7 +37,7 @@ impl SimpleRng {
     }
 
     pub fn next_f64(&mut self) -> f64 {
-        (self.next_u64() as f64) / (u64::MAX as f64)
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 
     pub fn range(&mut self, min: f64, max: f64) -> f64 {
@@ -76,11 +73,16 @@ pub struct Bounds {
 
 impl Bounds {
     pub fn new(battery_capacity: f64) -> Self {
+        let cap = if battery_capacity.is_finite() && battery_capacity > 0.0 {
+            battery_capacity
+        } else {
+            0.0
+        };
         Self {
             neg_price_threshold: (-15.0, 5.0),
             export_dump_threshold: (10.0, 100.0),
-            dump_reserve_demand: (0.0, battery_capacity),
-            dump_reserve_normal: (0.0, battery_capacity),
+            dump_reserve_demand: (0.0, cap),
+            dump_reserve_normal: (0.0, cap),
             pre_charge_price_threshold: (0.0, 100.0),
             pre_charge_soc_limit: (0.0, 1.0),
             pre_charge_start_hour: (0.0, 24.0),
@@ -88,7 +90,7 @@ impl Bounds {
             adaptive_safety_buffer: (-500.0, 1500.0),
             forecast_solar_weight: (0.0, 1.0),
             tier2_export_dump_threshold: (10.0, 100.0),
-            tier2_dump_reserve: (0.0, battery_capacity),
+            tier2_dump_reserve: (0.0, cap),
         }
     }
 }
@@ -397,6 +399,7 @@ pub struct TuningProgressEvent {
     pub best_params_monthly: Option<HashMap<String, EvolvedHeuristicConfig>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_tuning(
     records: &[SimRecord],
     sim_config_template: &SimConfig,
@@ -407,10 +410,63 @@ pub fn run_tuning(
     seed_config_monthly: Option<HashMap<String, EvolvedHeuristicConfig>>,
     progress_cb: Option<&(dyn Fn(TuningProgressEvent) -> bool + Send + Sync)>,
 ) -> Result<HashMap<String, EvolvedHeuristicConfig>, String> {
-    lower_current_thread_priority();
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::scope(|s| {
+            let handle = std::thread::Builder::new()
+                .name("tuning".into())
+                .spawn_scoped(s, move || {
+                    lower_current_thread_priority();
+                    run_tuning_inner(
+                        records,
+                        sim_config_template,
+                        generations,
+                        population_size,
+                        cycle_penalty,
+                        seed_config,
+                        seed_config_monthly,
+                        progress_cb,
+                    )
+                })
+                .map_err(|e| format!("Failed to spawn tuning thread: {}", e))?;
+
+            handle
+                .join()
+                .map_err(|_| "Tuning thread panicked".to_string())?
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_tuning_inner(
+            records,
+            sim_config_template,
+            generations,
+            population_size,
+            cycle_penalty,
+            seed_config,
+            seed_config_monthly,
+            progress_cb,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tuning_inner(
+    records: &[SimRecord],
+    sim_config_template: &SimConfig,
+    generations: u32,
+    population_size: u32,
+    cycle_penalty: f64,
+    seed_config: Option<EvolvedHeuristicConfig>,
+    seed_config_monthly: Option<HashMap<String, EvolvedHeuristicConfig>>,
+    progress_cb: Option<&(dyn Fn(TuningProgressEvent) -> bool + Send + Sync)>,
+) -> Result<HashMap<String, EvolvedHeuristicConfig>, String> {
     if records.is_empty() {
         return Err("No telemetry records found for tuning".to_string());
     }
+
+    let population_size = population_size.max(2);
 
     use std::collections::BTreeMap;
     let mut monthly_records: BTreeMap<u32, Vec<SimRecord>> = BTreeMap::new();
@@ -492,8 +548,9 @@ pub fn run_tuning(
                 .unwrap_or(4);
             let num_threads = if num_cores > 1 { num_cores - 1 } else { 1 };
 
-            let chunk_size = (population.len() + num_threads - 1) / num_threads;
+            let chunk_size = population.len().div_ceil(num_threads).max(1);
             let mut results = vec![(0.0, 0.0, 0.0); population.len()];
+            let mut thread_panicked = false;
 
             std::thread::scope(|s| {
                 let mut threads = Vec::new();
@@ -522,14 +579,23 @@ pub fn run_tuning(
                 }
 
                 for handle in threads {
-                    if let Ok((thread_id, chunk_res)) = handle.join() {
-                        let start_idx = thread_id * chunk_size;
-                        for (i, val) in chunk_res.into_iter().enumerate() {
-                            results[start_idx + i] = val;
+                    match handle.join() {
+                        Ok((thread_id, chunk_res)) => {
+                            let start_idx = thread_id * chunk_size;
+                            for (i, val) in chunk_res.into_iter().enumerate() {
+                                results[start_idx + i] = val;
+                            }
+                        }
+                        Err(_) => {
+                            thread_panicked = true;
                         }
                     }
                 }
             });
+
+            if thread_panicked {
+                return Err("Tuning worker thread panicked".to_string());
+            }
 
             let mut gen_best_cost = f64::MAX;
             let mut gen_best_idx = 0;
@@ -591,15 +657,21 @@ pub fn run_tuning(
 
             pop_with_res.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
+            if pop_with_res.len() < 2 {
+                return Err("Population size must be at least 2".to_string());
+            }
+
             let mut new_population = Vec::with_capacity(population_size as usize);
             new_population.push(pop_with_res[0].0.clone());
             new_population.push(pop_with_res[1].0.clone());
 
             let tournament_select =
                 |pop: &[(Individual, f64)], rng: &mut SimpleRng| -> Individual {
-                    let mut best_candidate = &pop[rng.range(0.0, pop.len() as f64) as usize];
+                    let idx = (rng.range(0.0, pop.len() as f64) as usize).min(pop.len() - 1);
+                    let mut best_candidate = &pop[idx];
                     for _ in 0..2 {
-                        let candidate = &pop[rng.range(0.0, pop.len() as f64) as usize];
+                        let idx = (rng.range(0.0, pop.len() as f64) as usize).min(pop.len() - 1);
+                        let candidate = &pop[idx];
                         if candidate.1 < best_candidate.1 {
                             best_candidate = candidate;
                         }
@@ -674,7 +746,7 @@ mod tests {
 
         let mut records = Vec::new();
         for h in 0..24 {
-            let record_dt = dt.clone() + chrono::Duration::hours(h);
+            let record_dt = dt + chrono::Duration::hours(h);
             records.push(SimRecord {
                 timestamp: record_dt.timestamp(),
                 dt_local: record_dt,

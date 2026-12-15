@@ -1,11 +1,18 @@
 use crate::config::{MqttBrokerConfig, SolaxWifiConfig};
-use crate::mqtt_helper::create_mqtt_client;
-use rumqttc::QoS;
 use serde::Deserialize;
 use std::collections::HashMap;
 use tokio::time::{Duration, sleep};
 
 use tokio_util::sync::CancellationToken;
+
+fn safe_duration(secs: f64, default_secs: f64) -> Duration {
+    let val = if secs.is_finite() && secs > 0.0 {
+        secs.max(0.05)
+    } else {
+        default_secs
+    };
+    Duration::from_secs_f64(val)
+}
 
 #[derive(Debug, Deserialize)]
 struct WifiResponse {
@@ -18,46 +25,17 @@ struct WifiResponse {
 pub async fn run_solax_wifi_driver(
     inverter_host: String,
     config: SolaxWifiConfig,
-    mqtt_config: MqttBrokerConfig,
+    _mqtt_config: MqttBrokerConfig,
     tx_telemetry: tokio::sync::mpsc::Sender<crate::dispatch_manager::TelemetryBatch>,
     cancel_token: CancellationToken,
 ) {
-    let base_topic = mqtt_config
-        .base_topic
-        .clone()
-        .unwrap_or_else(|| "sensors".to_string());
-    let client_id = format!("powerscraper-wifi-{}", inverter_host.replace('.', "-"));
-    let (mqtt_client, mut eventloop) = create_mqtt_client(&client_id, &mqtt_config);
-
-    // Spawn dummy MQTT loop to keep connection alive
-    let host_mqtt = inverter_host.clone();
-    let cancel_token_clone = cancel_token.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = cancel_token_clone.cancelled() => break,
-                res = eventloop.poll() => {
-                    if let Err(e) = res {
-                        println!("Wifi Driver [{}] MQTT error: {}", host_mqtt, e);
-                        tokio::select! {
-                            _ = cancel_token_clone.cancelled() => break,
-                            _ = sleep(Duration::from_secs(5)) => {}
-                        }
-                    }
-                }
-            }
-        }
-    });
-
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs_f64(config.timeout))
+        .timeout(safe_duration(config.timeout, 5.0))
         .build()
         .unwrap();
 
     let url = format!("http://{}/api/realTimeData.htm", inverter_host);
-    let poll_interval = Duration::from_secs_f64(config.poll_period);
-
-    let mut discovered_metrics = std::collections::HashSet::new();
+    let poll_interval = safe_duration(config.poll_period, 5.0);
 
     loop {
         if cancel_token.is_cancelled() {
@@ -130,26 +108,6 @@ pub async fn run_solax_wifi_driver(
                                             metrics: numeric_metrics,
                                         };
                                         let _ = tx_telemetry.try_send(batch);
-                                    }
-
-                                    for (metric, val) in vals {
-                                        if !discovered_metrics.contains(&metric) {
-                                            crate::mqtt_helper::publish_home_assistant_discovery(
-                                                &mqtt_client,
-                                                &mqtt_config,
-                                                &inverter_host,
-                                                &metric,
-                                                false,
-                                            )
-                                            .await;
-                                            discovered_metrics.insert(metric.clone());
-                                        }
-
-                                        let topic =
-                                            format!("{}/{}/{}", base_topic, inverter_host, metric);
-                                        let _ = mqtt_client
-                                            .publish(&topic, QoS::AtMostOnce, false, val)
-                                            .await;
                                     }
                                 }
                                 Err(e) => {

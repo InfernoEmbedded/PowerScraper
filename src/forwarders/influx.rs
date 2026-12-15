@@ -1,8 +1,12 @@
 use crate::config::InfluxConfig;
 use crate::dispatch_manager::TelemetryBatch;
 use std::collections::HashMap;
-use tokio::sync::mpsc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
+
+static INFLUX_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(8)));
 
 pub struct InfluxForwarder {
     config: InfluxConfig,
@@ -15,7 +19,10 @@ impl InfluxForwarder {
     }
 
     pub async fn run(mut self, cancel_token: CancellationToken) {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         println!("InfluxDB Forwarder running...");
         loop {
             tokio::select! {
@@ -52,6 +59,9 @@ pub async fn forward_to_influx(
         // sanitize key / value
         let key = k.replace(' ', "_").replace(',', "\\,").replace('=', "\\=");
         if let Ok(num) = v.parse::<f64>() {
+            if !num.is_finite() {
+                continue;
+            }
             fields.push(format!("{}={}", key, num));
         } else {
             let escaped_val = v.replace('"', "\\\"");
@@ -60,7 +70,22 @@ pub async fn forward_to_influx(
     }
 
     if !fields.is_empty() {
-        let line = format!("solax,inverter={} {}", device_name, fields.join(","));
+        let permit = match INFLUX_SEMAPHORE.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!(
+                    "InfluxDB forwarder dropping request for {}: concurrent request limit reached",
+                    device_name
+                );
+                return;
+            }
+        };
+
+        let escaped_device = device_name
+            .replace(',', "\\,")
+            .replace('=', "\\=")
+            .replace(' ', "\\ ");
+        let line = format!("solax,inverter={} {}", escaped_device, fields.join(","));
         let write_url = format!(
             "{}/api/v2/write?org=-&bucket={}/{}",
             config.influx_url, config.influx_database, config.influx_retention_policy
@@ -70,11 +95,13 @@ pub async fn forward_to_influx(
         let client = client.clone();
         let cancel_token_influx = cancel_token.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             tokio::select! {
                 _ = cancel_token_influx.cancelled() => {}
                 res = client
                     .post(&write_url)
                     .header("Authorization", format!("Token {}", token))
+                    .timeout(Duration::from_secs(10))
                     .body(line)
                     .send() => {
                         match res {

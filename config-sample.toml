@@ -22,6 +22,15 @@ timeout = 5 # seconds
 #installer_password = 12345 # The installer password for the inverter (same as used on the front panel), required if you want to use battery control
 inverters = ['solax-g3.lan']
 
+# Enable this section to scrape Modbus/TCP or Modbus/RTU for FoxESS inverters (H1, AC1, AIO, H3, H3-Pro, H3-Smart, KH)
+#[Foxess-Modbus]
+#poll_period = 2 # seconds
+#timeout = 5 # seconds
+#slave_id = 247 # Default is 247; configurable via inverter LCD (password 0000)
+#model = "auto" # "auto", "modern" (H3-Pro, H3-Smart, KH, H1-G2), or "classic" (H1, AC1, H3)
+#inverters = ['foxess1']
+#hostnames = ['192.168.1.150:502'] # Or serial port e.g. '/dev/ttyUSB0'
+
 # Enable this section to scrape Modbus/RTU (RS485) connected SDM630v2 energy meters
 #[SDM630Modbusv2]
 #poll_period = 1 # seconds

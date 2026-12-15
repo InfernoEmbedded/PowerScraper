@@ -17,27 +17,6 @@ pub async fn run_mqtt_inverter_driver(
         .clone()
         .unwrap_or_else(|| "sensors".to_string());
 
-    // Connect to the main local broker for publishing standard metrics
-    let main_client_id = format!("powerscraper-mqtt-inverter-pub-{}", inverter_name);
-    let (pub_client, mut pub_eventloop) = create_mqtt_client(&main_client_id, &mqtt_config);
-
-    // Spawn task to poll main broker's eventloop
-    let cancel_clone = cancel_token.clone();
-    let inverter_name_clone = inverter_name.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = cancel_clone.cancelled() => break,
-                res = pub_eventloop.poll() => {
-                    if let Err(e) = res {
-                        eprintln!("Publisher client error for inverter [{}]: {}", inverter_name_clone, e);
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    });
-
     // Determine target broker for subscribing (the custom one or fallback to main/local)
     let broker = config
         .broker
@@ -62,6 +41,7 @@ pub async fn run_mqtt_inverter_driver(
         base_topic: Some(base_topic.clone()),
         home_assistant_discovery: mqtt_config.home_assistant_discovery,
         home_assistant_prefix: mqtt_config.home_assistant_prefix.clone(),
+        ..Default::default()
     };
 
     let sub_client_id = format!("powerscraper-mqtt-inverter-sub-{}", inverter_name);
@@ -156,8 +136,6 @@ pub async fn run_mqtt_inverter_driver(
     let mut battery_capacity = 0;
     let mut battery_power = 0.0;
 
-    let mut discovered_metrics = std::collections::HashSet::new();
-
     loop {
         tokio::select! {
             _ = cancel_token.cancelled() => break,
@@ -189,7 +167,10 @@ pub async fn run_mqtt_inverter_driver(
 
                                 if let Some(metric_name) = matched_metric {
                                     // Parse value
-                                    let parsed_val: Option<f64> = payload.parse::<f64>().ok();
+                                    let parsed_val: Option<f64> = payload
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite());
 
                                     if let Some(val) = parsed_val {
                                          let mut metrics = std::collections::HashMap::new();
@@ -199,7 +180,12 @@ pub async fn run_mqtt_inverter_driver(
                                              timestamp: chrono::Utc::now().timestamp(),
                                              metrics,
                                          };
-                                         let _ = tx_telemetry.try_send(batch);
+                                         if let Err(e) = tx_telemetry.try_send(batch) {
+                                             eprintln!(
+                                                 "MQTT Inverter [{}] failed to send telemetry batch: {}",
+                                                 inverter_name, e
+                                             );
+                                         }
 
                                          if metric_name == "PV1 Power" {
                                             pv1_power = val;
@@ -214,7 +200,7 @@ pub async fn run_mqtt_inverter_driver(
                                         } else if metric_name == "PV2 Current" {
                                             pv2_current = val;
                                         } else if metric_name == "Battery Capacity" {
-                                            battery_capacity = val.round() as u32;
+                                            battery_capacity = val.clamp(0.0, 100.0).round() as u32;
                                         } else if metric_name == "Battery Power" {
                                             battery_power = val;
                                         }
@@ -226,43 +212,18 @@ pub async fn run_mqtt_inverter_driver(
                                             } else {
                                                 (pv1_voltage * pv1_current) + (pv2_voltage * pv2_current)
                                             };
-                                            inv.pv_power = total_pv.round() as u32;
-                                            inv.battery_capacity = battery_capacity as u8;
+                                            inv.pv_power = total_pv.clamp(0.0, u32::MAX as f64).round() as u32;
+                                            inv.battery_capacity = battery_capacity.min(100) as u8;
                                             inv.battery_power = battery_power.round() as i32;
                                             inv.run_mode = 2; // Normal running state
                                             inv.driver_type = Some("MQTTInverter".to_string());
                                             inv.raw_metrics.insert(metric_name.to_string(), payload.clone());
                                             inv.last_updated = Some(std::time::SystemTime::now()
                                                 .duration_since(std::time::UNIX_EPOCH)
-                                                .unwrap()
+                                                .unwrap_or_default()
                                                 .as_secs());
                                         }
                                     }
-
-                                    // Publish HA auto-discovery (to main/local broker)
-                                    if !discovered_metrics.contains(metric_name) {
-                                        crate::mqtt_helper::publish_home_assistant_discovery(
-                                            &pub_client,
-                                            &mqtt_config,
-                                            &inverter_name,
-                                            metric_name,
-                                            false,
-                                        )
-                                        .await;
-                                        discovered_metrics.insert(metric_name.to_string());
-                                    }
-
-                                    // Republish to main/local broker under the standard topic format
-                                    let target_topic = format!("{}/{}/{}", base_topic, inverter_name, metric_name);
-                                    if let Err(e) = pub_client
-                                        .publish(&target_topic, QoS::AtMostOnce, false, payload)
-                                        .await
-                                        {
-                                            println!(
-                                                "MQTT Inverter [{}] failed to publish standard topic {}: {}",
-                                                inverter_name, target_topic, e
-                                            );
-                                        }
                                 }
                             }
                             _ => {}

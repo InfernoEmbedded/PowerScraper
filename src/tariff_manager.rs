@@ -1,6 +1,23 @@
 use crate::config::{TariffConfig, TouTariffPeriod};
 use chrono::{Local, NaiveTime, Timelike};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+fn read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> RwLockReadGuard<'a, T> {
+    lock.read().unwrap_or_else(|e| {
+        eprintln!("RwLock poisoned on read ({}), recovering inner value", name);
+        e.into_inner()
+    })
+}
+
+fn write_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> RwLockWriteGuard<'a, T> {
+    lock.write().unwrap_or_else(|e| {
+        eprintln!(
+            "RwLock poisoned on write ({}), recovering inner value",
+            name
+        );
+        e.into_inner()
+    })
+}
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -51,9 +68,9 @@ impl TariffManager {
 
     pub fn get_current_rates(&self) -> CurrentTariffRates {
         match &self.config {
-            Some(TariffConfig::Flat { .. }) => *self.current_rates.read().unwrap(),
+            Some(TariffConfig::Flat { .. }) => *read_lock(&self.current_rates, "current_rates"),
             Some(TariffConfig::Tou { periods }) => Self::lookup_tou_rate(periods),
-            Some(TariffConfig::Amber { .. }) => *self.current_rates.read().unwrap(),
+            Some(TariffConfig::Amber { .. }) => *read_lock(&self.current_rates, "current_rates"),
             None => CurrentTariffRates::default(),
         }
     }
@@ -63,7 +80,7 @@ impl TariffManager {
     }
 
     pub fn set_current_rates(&self, rates: CurrentTariffRates) {
-        let mut r = self.current_rates.write().unwrap();
+        let mut r = write_lock(&self.current_rates, "current_rates");
         *r = rates;
     }
 
@@ -104,6 +121,7 @@ impl TariffManager {
         CurrentTariffRates::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn calculate_dynamic_threshold(
         forecast: &[AmberForecastInterval],
         battery_kwh: f64,
@@ -112,6 +130,7 @@ impl TariffManager {
         max_discharge_w: f64,
         floor_price: f64,
         solar_cutoff_ts: Option<i64>,
+        expected_load_kwh: f64,
     ) -> Option<f64> {
         if battery_kwh <= 0.0 || max_discharge_w <= 0.0 {
             return None;
@@ -120,9 +139,14 @@ impl TariffManager {
         if dump_soc_pct <= 0.5 {
             return None;
         }
-        let energy_to_dump_kwh = (dump_soc_pct / 100.0) * battery_kwh;
-        let discharge_kw = max_discharge_w / 1000.0;
-        let needed_mins = (energy_to_dump_kwh / discharge_kw) * 60.0;
+        let energy_above_reserve_kwh = (dump_soc_pct / 100.0) * battery_kwh;
+        let energy_to_dump_kwh = (energy_above_reserve_kwh - expected_load_kwh.max(0.0)).max(0.0);
+        if energy_to_dump_kwh <= 0.05 {
+            return None;
+        }
+        // Account for inverter losses, house load overhead, and 5-minute price volatility within 30-min blocks
+        let effective_discharge_kw = (max_discharge_w / 1000.0) * 0.85;
+        let needed_mins = (energy_to_dump_kwh / effective_discharge_kw) * 60.0 + 15.0;
 
         let filtered: Vec<AmberForecastInterval> = if let Some(cutoff) = solar_cutoff_ts {
             forecast
@@ -152,10 +176,30 @@ impl TariffManager {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        let now_ts = chrono::Utc::now().timestamp();
         let mut accum_mins = 0.0;
         let mut cutoff = floor_price;
         for interval in &sorted {
-            accum_mins += interval.duration_mins;
+            let interval_mins =
+                if let (Some(st), Some(et)) = (&interval.start_time, &interval.end_time) {
+                    if let (Ok(sdt), Ok(edt)) = (
+                        chrono::DateTime::parse_from_rfc3339(st),
+                        chrono::DateTime::parse_from_rfc3339(et),
+                    ) {
+                        let s = sdt.timestamp();
+                        let e = edt.timestamp();
+                        if s <= now_ts && now_ts < e {
+                            ((e - now_ts) as f64 / 60.0).clamp(0.0, interval.duration_mins)
+                        } else {
+                            interval.duration_mins
+                        }
+                    } else {
+                        interval.duration_mins
+                    }
+                } else {
+                    interval.duration_mins
+                };
+            accum_mins += interval_mins;
             cutoff = interval.export_rate;
             if accum_mins >= needed_mins {
                 break;
@@ -165,6 +209,28 @@ impl TariffManager {
         Some(cutoff.max(floor_price))
     }
 
+    pub fn get_forecast_peak_export(&self, solar_cutoff_ts: Option<i64>) -> Option<f64> {
+        let forecast = read_lock(&self.forecast_intervals, "forecast_intervals");
+        forecast
+            .iter()
+            .filter(|interval| {
+                if let Some(cutoff) = solar_cutoff_ts {
+                    if let Some(ref st) = interval.start_time {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(st) {
+                            return dt.timestamp() < cutoff;
+                        }
+                    }
+                }
+                true
+            })
+            .map(|i| i.export_rate)
+            .filter(|r| r.is_finite())
+            .fold(None, |acc: Option<f64>, r| {
+                Some(acc.map_or(r, |m| m.max(r)))
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn update_dynamic_threshold(
         &self,
         battery_kwh: f64,
@@ -173,8 +239,9 @@ impl TariffManager {
         max_discharge_w: f64,
         floor_price: f64,
         solar_cutoff_ts: Option<i64>,
+        expected_load_kwh: f64,
     ) -> Option<f64> {
-        let forecast = self.forecast_intervals.read().unwrap().clone();
+        let forecast = read_lock(&self.forecast_intervals, "forecast_intervals").clone();
         let threshold = Self::calculate_dynamic_threshold(
             &forecast,
             battery_kwh,
@@ -183,8 +250,9 @@ impl TariffManager {
             max_discharge_w,
             floor_price,
             solar_cutoff_ts,
+            expected_load_kwh,
         );
-        let mut dt = self.dynamic_export_threshold.write().unwrap();
+        let mut dt = write_lock(&self.dynamic_export_threshold, "dynamic_export_threshold");
         *dt = threshold;
         if let Ok(mut status) = crate::web_server::get_system_status().lock() {
             status.dynamic_export_threshold = threshold;
@@ -193,65 +261,105 @@ impl TariffManager {
     }
 
     pub fn get_dynamic_export_threshold(&self) -> Option<f64> {
-        *self.dynamic_export_threshold.read().unwrap()
+        *read_lock(&self.dynamic_export_threshold, "dynamic_export_threshold")
     }
 
     pub fn set_forecast_intervals(&self, intervals: Vec<AmberForecastInterval>) {
-        let mut f = self.forecast_intervals.write().unwrap();
+        let mut f = write_lock(&self.forecast_intervals, "forecast_intervals");
         *f = intervals;
     }
 
     pub fn get_forecast_intervals(&self) -> Vec<AmberForecastInterval> {
-        self.forecast_intervals.read().unwrap().clone()
+        read_lock(&self.forecast_intervals, "forecast_intervals").clone()
     }
 
     pub async fn start_background_loop(&self, cancel_token: CancellationToken) {
         if let Some(TariffConfig::Amber {
-            api_key,
-            site_id,
-            api_url,
-            ..
+            api_key, api_url, ..
         }) = &self.config
         {
             let base_url = api_url
                 .clone()
                 .unwrap_or_else(|| "https://api.amber.com.au".to_string());
             let client = reqwest::Client::new();
-            let url = format!(
-                "{}/v1/sites/{}/prices/current?resolution=5&next=48",
-                base_url.trim_end_matches('/'),
-                site_id
-            );
             let current_rates_clone = self.current_rates.clone();
             let forecast_intervals_clone = self.forecast_intervals.clone();
-
-            // Run immediate update
-            if let Err(e) = Self::fetch_amber_prices(
-                &client,
-                &url,
-                api_key,
-                &current_rates_clone,
-                &forecast_intervals_clone,
-            )
-            .await
-            {
-                println!("Error initializing Amber prices: {}", e);
-            }
+            let mut resolved_site_id: Option<String> = None;
 
             loop {
+                if resolved_site_id.is_none() {
+                    match Self::fetch_amber_site_id(&client, &base_url, api_key).await {
+                        Ok(id) => {
+                            println!("Resolved Amber Site ID: {}", id);
+                            resolved_site_id = Some(id);
+                        }
+                        Err(e) => {
+                            println!("Error resolving Amber Site ID: {}", e);
+                        }
+                    }
+                }
+
+                if let Some(ref site_id) = resolved_site_id {
+                    let url = format!(
+                        "{}/v1/sites/{}/prices/current?resolution=5&next=288",
+                        base_url.trim_end_matches('/'),
+                        site_id
+                    );
+                    if let Err(e) = Self::fetch_amber_prices(
+                        &client,
+                        &url,
+                        api_key,
+                        &current_rates_clone,
+                        &forecast_intervals_clone,
+                    )
+                    .await
+                    {
+                        println!("Error polling Amber prices: {}", e);
+                        // Retain last known price in case of failure
+                    }
+                }
+
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
                         break;
                     }
-                    _ = sleep(Duration::from_secs(60)) => {
-                        if let Err(e) = Self::fetch_amber_prices(&client, &url, api_key, &current_rates_clone, &forecast_intervals_clone).await {
-                            println!("Error polling Amber prices: {}", e);
-                            // Retain last known price in case of failure
-                        }
-                    }
+                    _ = sleep(Duration::from_secs(60)) => {}
                 }
             }
         }
+    }
+
+    async fn fetch_amber_site_id(
+        client: &reqwest::Client,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        #[derive(serde::Deserialize)]
+        struct AmberSite {
+            id: String,
+            status: Option<String>,
+        }
+
+        let url = format!("{}/v1/sites", base_url.trim_end_matches('/'));
+        let resp = client
+            .get(&url)
+            .bearer_auth(api_key)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(format!("HTTP error status: {}", resp.status()).into());
+        }
+
+        let sites: Vec<AmberSite> = resp.json().await?;
+        let site = sites
+            .iter()
+            .find(|s| s.status.as_deref() == Some("active"))
+            .or_else(|| sites.first())
+            .ok_or("No sites found for Amber API key")?;
+
+        Ok(site.id.clone())
     }
 
     async fn fetch_amber_prices(
@@ -294,22 +402,32 @@ impl TariffManager {
         let has_current_interval = prices
             .iter()
             .any(|p| p.interval_type.as_deref() == Some("CurrentInterval"));
+        let mut seen_general = false;
+        let mut seen_feedin = false;
 
         for price in &prices {
-            let is_current = if has_current_interval {
-                price.interval_type.as_deref() == Some("CurrentInterval")
-            } else {
-                true
-            };
+            let is_current_type = price.interval_type.as_deref() == Some("CurrentInterval");
 
             if price.channel_type == "general" {
-                if is_current {
+                let should_set = if has_current_interval {
+                    is_current_type
+                } else {
+                    !seen_general
+                };
+                if should_set {
                     import_rate = price.per_kwh;
+                    seen_general = true;
                 }
             } else if price.channel_type == "feedIn" {
                 let exp_rate = -price.per_kwh;
-                if is_current {
+                let should_set = if has_current_interval {
+                    is_current_type
+                } else {
+                    !seen_feedin
+                };
+                if should_set {
                     export_rate = exp_rate;
+                    seen_feedin = true;
                 }
                 new_forecast.push(AmberForecastInterval {
                     start_time: price.start_time.clone(),
@@ -324,12 +442,12 @@ impl TariffManager {
         }
 
         {
-            let mut r = current_rates.write().unwrap();
+            let mut r = write_lock(current_rates, "current_rates");
             r.import_rate = import_rate;
             r.export_rate = export_rate;
         }
         {
-            let mut f = forecast_intervals.write().unwrap();
+            let mut f = write_lock(forecast_intervals, "forecast_intervals");
             *f = new_forecast;
         }
 
@@ -424,7 +542,6 @@ mod tests {
     async fn test_background_loop_cancellation() {
         let config = TariffConfig::Amber {
             api_key: "key".to_string(),
-            site_id: "site".to_string(),
             negative_export_prevent: false,
             low_price_charge: false,
             low_price_threshold: 0.0,
@@ -527,36 +644,42 @@ mod tests {
         ];
 
         // Battery: 10 kWh, Current SOC: 90%, Reserve: 50% -> Need to dump 40% * 10 kWh = 4 kWh.
-        // At 4000 W (4 kW), dump time = 1 hour = 60 mins.
-        // Top 60 mins of prices are 45.0 (30m) and 35.0 (30m).
-        // Cutoff price = 35.0 c/kWh.
+        // At 4000 W (4 kW) with 0.85 effective factor + 15 min buffer:
+        // needed_mins = (4 / 3.4) * 60 + 15 = 85.59 mins -> top 3 intervals (90 mins): 45.0, 35.0, 22.0.
+        // Cutoff price = 22.0 c/kWh.
         let threshold = TariffManager::calculate_dynamic_threshold(
             &forecast, 10.0,   // 10 kWh
             90.0,   // 90% SOC
             50.0,   // 50% reserve
             4000.0, // 4 kW
             15.0,   // 15 c floor
-            None,
+            None, 0.0,
         );
-        assert_eq!(threshold, Some(35.0));
+        assert_eq!(threshold, Some(22.0));
 
-        // When battery SOC is 70% (needs only 20% * 10 = 2 kWh, 30 mins at 4kW):
-        // Top 30 mins is just 45.0 c/kWh -> Cutoff price should be 45.0!
+        // When battery SOC is 70% (needs 20% * 10 = 2 kWh -> (2 / 3.4) * 60 + 15 = 50.29 mins):
+        // Top 2 intervals (60 mins): 45.0, 35.0 -> Cutoff price should be 35.0!
         let threshold_higher = TariffManager::calculate_dynamic_threshold(
-            &forecast, 10.0, 70.0, 50.0, 4000.0, 15.0, None,
+            &forecast, 10.0, 70.0, 50.0, 4000.0, 15.0, None, 0.0,
         );
-        assert_eq!(threshold_higher, Some(45.0));
+        assert_eq!(threshold_higher, Some(35.0));
+
+        // When expected overnight household load consumes all excess above reserve -> None
+        let threshold_consumed_by_load = TariffManager::calculate_dynamic_threshold(
+            &forecast, 10.0, 70.0, 50.0, 4000.0, 15.0, None, 2.0,
+        );
+        assert_eq!(threshold_consumed_by_load, None);
 
         // When battery SOC <= reserve SOC (50%), no dump needed -> None
         let threshold_none = TariffManager::calculate_dynamic_threshold(
-            &forecast, 10.0, 50.0, 50.0, 4000.0, 15.0, None,
+            &forecast, 10.0, 50.0, 50.0, 4000.0, 15.0, None, 0.0,
         );
         assert_eq!(threshold_none, None);
 
         // Clamping to floor price: if needed mins reaches into low prices (e.g. 10.0 c), floor clamps it to 15.0 c
         let threshold_floored = TariffManager::calculate_dynamic_threshold(
             &forecast, 10.0, 100.0, 10.0, // 9 kWh = 135 mins at 4kW
-            4000.0, 15.0, None,
+            4000.0, 15.0, None, 0.0,
         );
         assert_eq!(threshold_floored, Some(15.0));
 
@@ -593,6 +716,7 @@ mod tests {
             4000.0,
             15.0,
             Some(cutoff_ts),
+            0.0,
         );
         // The 80c spike is excluded because it's past the solar horizon, leaving 25c as cutoff
         assert_eq!(threshold_filtered, Some(25.0));
@@ -675,6 +799,40 @@ mod tests {
         let res =
             TariffManager::fetch_amber_prices(&client, &url, "test-key", &rates, &forecast).await;
         assert!(res.is_err());
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_amber_site_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"[
+                {"id": "01OLDINACTIVESITE", "status": "closed"},
+                {"id": "01ACTIVESITE12345", "status": "active"}
+            ]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let site_id = TariffManager::fetch_amber_site_id(&client, &base_url, "test-key")
+            .await
+            .unwrap();
+        assert_eq!(site_id, "01ACTIVESITE12345");
 
         server_task.await.unwrap();
     }

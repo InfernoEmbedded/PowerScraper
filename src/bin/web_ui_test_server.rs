@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut status = PowerScraper::web_server::get_system_status()
             .lock()
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         status.active_mode = "Auto".to_string();
         status.grid_target = 100.0;
         status.meter_power = -250.5;
@@ -91,9 +91,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status.power_budget_with_charging = Some(1500.0);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
-        status.meter_last_updated = Some(now - 5);
+        status.meter_last_updated = Some(now.saturating_sub(5));
 
         let mut invs = std::collections::HashMap::new();
         invs.insert(
@@ -103,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 battery_power: -1200,
                 pv_power: 3200,
                 run_mode: 2,
-                last_updated: Some(now - 15),
+                last_updated: Some(now.saturating_sub(15)),
                 calculated_battery_capacity: Some(13.82),
                 requested_power: Some(-1000),
                 command_power: Some(-1000),
@@ -117,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 battery_power: 1000,
                 pv_power: 1500,
                 run_mode: 2,
-                last_updated: Some(now - 45),
+                last_updated: Some(now.saturating_sub(45)),
                 calculated_battery_capacity: Some(13.82),
                 requested_power: Some(500),
                 command_power: Some(500),
@@ -132,22 +132,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn task to drain reload signals and update system status
     let db_path_clone = db_path.clone();
     tokio::spawn(async move {
-        while let Some(_) = reload_rx.recv().await {
+        while reload_rx.recv().await.is_some() {
             println!("Test server received config reload signal");
             // Load the updated config from DB and update status
-            if let Ok(cfg) = Config::load_from_db(&db_path_clone) {
-                if let Some(ref bc) = cfg.battery_control {
-                    let mut status = PowerScraper::web_server::get_system_status()
-                        .lock()
-                        .unwrap();
-                    if let Some(ref mode) = bc.initial_mode {
-                        println!("Test server: Updating active_mode in status to: {}", mode);
-                        status.active_mode = mode.clone();
-                    }
-                    if let Some(target) = bc.grid_target {
-                        println!("Test server: Updating grid_target in status to: {}", target);
-                        status.grid_target = target;
-                    }
+            if let Ok(cfg) = Config::load_from_db(&db_path_clone)
+                && let Some(ref bc) = cfg.battery_control
+            {
+                let mut status = PowerScraper::web_server::get_system_status()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mode) = bc.initial_mode {
+                    println!("Test server: Updating active_mode in status to: {}", mode);
+                    status.active_mode = mode.clone();
+                }
+                if let Some(target) = bc.grid_target {
+                    println!("Test server: Updating grid_target in status to: {}", target);
+                    status.grid_target = target;
                 }
             }
         }

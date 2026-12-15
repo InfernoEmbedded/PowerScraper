@@ -58,6 +58,31 @@ pub struct SolaxG3ModbusConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "kebab-case")]
+pub struct FoxessModbusConfig {
+    #[serde(alias = "poll_period")]
+    pub poll_period: f64,
+    #[serde(default = "default_foxess_timeout")]
+    pub timeout: f64,
+    #[serde(alias = "power_budget_avg_samples")]
+    pub power_budget_avg_samples: Option<usize>,
+    #[serde(default = "default_foxess_slave_id")]
+    pub slave_id: Option<u8>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub inverters: Vec<String>,
+    pub hostnames: Option<Vec<String>>,
+}
+
+fn default_foxess_timeout() -> f64 {
+    5.0
+}
+
+fn default_foxess_slave_id() -> Option<u8> {
+    Some(247)
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "kebab-case")]
 pub struct SerialMeterConfig {
     #[serde(alias = "poll_period")]
     pub poll_period: f64,
@@ -172,7 +197,7 @@ pub struct InfluxConfig {
     pub influx_retention_policy: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MqttBrokerConfig {
     #[serde(default)]
@@ -187,6 +212,12 @@ pub struct MqttBrokerConfig {
     pub home_assistant_discovery: Option<bool>,
     #[serde(alias = "home_assistant_prefix")]
     pub home_assistant_prefix: Option<String>,
+    #[serde(default, alias = "publish_fast_interval_secs")]
+    pub publish_fast_interval_secs: Option<u64>,
+    #[serde(default, alias = "publish_slow_interval_secs")]
+    pub publish_slow_interval_secs: Option<u64>,
+    #[serde(default, alias = "publish_heartbeat_secs")]
+    pub publish_heartbeat_secs: Option<u64>,
 }
 
 impl MqttBrokerConfig {
@@ -202,6 +233,18 @@ impl MqttBrokerConfig {
         self.home_assistant_prefix
             .clone()
             .unwrap_or_else(|| "homeassistant".to_string())
+    }
+
+    pub fn publish_fast_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.publish_fast_interval_secs.unwrap_or(2))
+    }
+
+    pub fn publish_slow_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.publish_slow_interval_secs.unwrap_or(10))
+    }
+
+    pub fn publish_heartbeat(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.publish_heartbeat_secs.unwrap_or(60))
     }
 }
 
@@ -298,7 +341,6 @@ pub enum TariffConfig {
     #[serde(rename_all = "kebab-case")]
     Amber {
         api_key: String,
-        site_id: String,
         #[serde(default)]
         negative_export_prevent: bool,
         #[serde(default)]
@@ -445,6 +487,20 @@ pub struct SolaxBatteryControlConfig {
     pub min_charge_hysteresis: Option<u8>,
     #[serde(default, alias = "auto-cost-margin", alias = "auto_cost_margin")]
     pub auto_cost_margin: Option<f64>,
+    #[serde(default, alias = "cycle-cost-cents", alias = "cycle_cost_cents")]
+    pub cycle_cost_cents: Option<f64>,
+    #[serde(
+        default,
+        alias = "forecast-soc-enabled",
+        alias = "forecast_soc_enabled"
+    )]
+    pub forecast_soc_enabled: bool,
+    #[serde(
+        default,
+        alias = "forecast-solar-safety-factor",
+        alias = "forecast_solar_safety_factor"
+    )]
+    pub forecast_solar_safety_factor: Option<f64>,
 }
 
 fn default_flush_interval() -> u32 {
@@ -483,6 +539,9 @@ pub struct Config {
     #[serde(rename = "Solax-G3-Modbus", alias = "Solax-XHybrid-Modbus")]
     pub solax_g3_modbus: Option<SolaxG3ModbusConfig>,
 
+    #[serde(rename = "Foxess-Modbus", alias = "FoxESS-Modbus")]
+    pub foxess_modbus: Option<FoxessModbusConfig>,
+
     #[serde(rename = "SDM630Modbusv2", alias = "SDM630ModbusV2")]
     pub sdm630_modbus_v2: Option<SerialMeterConfig>,
 
@@ -511,16 +570,288 @@ pub struct Config {
     pub location: Option<LocationConfig>,
 }
 
+fn check_positive_finite(field: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("{} must be a finite number > 0 (got {})", field, v));
+    }
+    Ok(())
+}
+
+fn check_non_negative_finite(field: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!(
+            "{} must be a finite number >= 0 (got {})",
+            field, v
+        ));
+    }
+    Ok(())
+}
+
+fn check_finite_range(field: &str, v: f64, min: f64, max: f64) -> Result<(), String> {
+    if !v.is_finite() || !(min..=max).contains(&v) {
+        return Err(format!(
+            "{} must be a finite number in {}..={} (got {})",
+            field, min, max, v
+        ));
+    }
+    Ok(())
+}
+
+fn check_finite(field: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!("{} must be a finite number (got {})", field, v));
+    }
+    Ok(())
+}
+
+fn validate_evolved_heuristic(prefix: &str, h: &EvolvedHeuristicConfig) -> Result<(), String> {
+    check_finite(
+        &format!("{}.neg_price_threshold", prefix),
+        h.neg_price_threshold,
+    )?;
+    check_finite(
+        &format!("{}.export_dump_threshold", prefix),
+        h.export_dump_threshold,
+    )?;
+    check_finite(
+        &format!("{}.dump_reserve_demand", prefix),
+        h.dump_reserve_demand,
+    )?;
+    check_finite(
+        &format!("{}.dump_reserve_normal", prefix),
+        h.dump_reserve_normal,
+    )?;
+    check_finite(
+        &format!("{}.pre_charge_price_threshold", prefix),
+        h.pre_charge_price_threshold,
+    )?;
+    check_finite(
+        &format!("{}.pre_charge_soc_limit", prefix),
+        h.pre_charge_soc_limit,
+    )?;
+    check_finite(
+        &format!("{}.adaptive_safety_buffer", prefix),
+        h.adaptive_safety_buffer,
+    )?;
+    check_finite(
+        &format!("{}.forecast_solar_weight", prefix),
+        h.forecast_solar_weight,
+    )?;
+    check_finite(
+        &format!("{}.tier2_export_dump_threshold", prefix),
+        h.tier2_export_dump_threshold,
+    )?;
+    check_finite(
+        &format!("{}.tier2_dump_reserve", prefix),
+        h.tier2_dump_reserve,
+    )?;
+    Ok(())
+}
+
 impl Config {
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(ref c) = self.solax_wifi {
+            check_positive_finite("Solax-Wifi.poll_period", c.poll_period)?;
+            check_positive_finite("Solax-Wifi.timeout", c.timeout)?;
+        }
+        if let Some(ref c) = self.solax_modbus {
+            check_positive_finite("Solax-Modbus.poll_period", c.poll_period)?;
+            check_positive_finite("Solax-Modbus.timeout", c.timeout)?;
+        }
+        if let Some(ref c) = self.solax_g4_modbus {
+            check_positive_finite("Solax-G4-Modbus.poll_period", c.poll_period)?;
+            check_positive_finite("Solax-G4-Modbus.timeout", c.timeout)?;
+        }
+        if let Some(ref c) = self.solax_g3_modbus {
+            check_positive_finite("Solax-G3-Modbus.poll_period", c.poll_period)?;
+            check_positive_finite("Solax-G3-Modbus.timeout", c.timeout)?;
+        }
+        if let Some(ref c) = self.foxess_modbus {
+            check_positive_finite("Foxess-Modbus.poll_period", c.poll_period)?;
+            check_positive_finite("Foxess-Modbus.timeout", c.timeout)?;
+        }
+        for (name, serial) in [
+            ("SDM630Modbusv2", &self.sdm630_modbus_v2),
+            ("DTSU666", &self.dtsu666),
+        ] {
+            if let Some(c) = serial {
+                check_positive_finite(&format!("{}.poll_period", name), c.poll_period)?;
+                check_positive_finite(&format!("{}.timeout", name), c.timeout)?;
+                if let Some(ext) = c.extended_poll_period {
+                    check_positive_finite(&format!("{}.extended_poll_period", name), ext)?;
+                }
+            }
+        }
+        if let Some(ref c) = self.mqtt_power_meter {
+            if let Some(p) = c.poll_period {
+                check_positive_finite("MQTTPowerMeter.poll_period", p)?;
+            }
+            for (name, dev) in &c.meter_devices {
+                if let Some(p) = dev.poll_period {
+                    check_positive_finite(&format!("MQTTPowerMeter.{}.poll_period", name), p)?;
+                }
+            }
+        }
+        if let Some(ref c) = self.emoncms {
+            check_positive_finite("emoncms.timeout", c.timeout)?;
+        }
+        if let Some(ref loc) = self.location {
+            check_finite_range("Location.latitude", loc.latitude, -90.0, 90.0)?;
+            check_finite_range("Location.longitude", loc.longitude, -180.0, 180.0)?;
+            for (idx, arr) in loc.arrays.iter().enumerate() {
+                let prefix = format!("Location.arrays[{}]", idx);
+                check_finite_range(&format!("{}.tilt", prefix), arr.tilt, 0.0, 90.0)?;
+                check_finite_range(&format!("{}.azimuth", prefix), arr.azimuth, 0.0, 360.0)?;
+                for (opt_name, opt_val) in [
+                    ("capacity-w", arr.capacity_w),
+                    ("voc", arr.voc),
+                    ("isc", arr.isc),
+                    ("vmp", arr.vmp),
+                    ("imp", arr.imp),
+                ] {
+                    if let Some(v) = opt_val {
+                        check_non_negative_finite(&format!("{}.{}", prefix, opt_name), v)?;
+                    }
+                }
+                for (opt_name, opt_val) in [
+                    ("temp-coeff-isc", arr.temp_coeff_isc),
+                    ("temp-coeff-voc", arr.temp_coeff_voc),
+                    ("temp-coeff-pmax", arr.temp_coeff_pmax),
+                ] {
+                    if let Some(v) = opt_val {
+                        check_finite(&format!("{}.{}", prefix, opt_name), v)?;
+                    }
+                }
+            }
+        }
+        if let Some(ref bc) = self.battery_control {
+            if let Some(gt) = bc.grid_target {
+                check_finite("Solax-BatteryControl.grid_target", gt)?;
+            }
+            if let Some(acm) = bc.auto_cost_margin {
+                check_finite("Solax-BatteryControl.auto_cost_margin", acm)?;
+            }
+            if let Some(cc) = bc.cycle_cost_cents {
+                check_non_negative_finite("Solax-BatteryControl.cycle_cost_cents", cc)?;
+            }
+            if let Some(sf) = bc.forecast_solar_safety_factor {
+                check_finite_range(
+                    "Solax-BatteryControl.forecast_solar_safety_factor",
+                    sf,
+                    0.0,
+                    1.5,
+                )?;
+            }
+            for (name, inv) in &bc.inverter {
+                let prefix = format!("Solax-BatteryControl.Inverter.{}", name);
+                check_non_negative_finite(
+                    &format!("{}.single_phase_charge_limit", prefix),
+                    inv.single_phase_charge_limit,
+                )?;
+                check_non_negative_finite(
+                    &format!("{}.single_phase_discharge_limit", prefix),
+                    inv.single_phase_discharge_limit,
+                )?;
+                check_non_negative_finite(&format!("{}.max_charge", prefix), inv.max_charge)?;
+                check_non_negative_finite(&format!("{}.max_discharge", prefix), inv.max_discharge)?;
+                check_non_negative_finite(
+                    &format!("{}.grace_power_threshold", prefix),
+                    inv.grace_power_threshold,
+                )?;
+                check_non_negative_finite(
+                    &format!("{}.grace_charge_power", prefix),
+                    inv.grace_charge_power,
+                )?;
+                if let Some(cap) = inv.battery_capacity {
+                    check_non_negative_finite(&format!("{}.battery_capacity", prefix), cap)?;
+                }
+            }
+            for (name, period) in &bc.period {
+                if let Some(fd) = period.force_discharge {
+                    check_non_negative_finite(
+                        &format!("Solax-BatteryControl.Period.{}.force_discharge", name),
+                        fd,
+                    )?;
+                }
+            }
+            if let Some(ref tariff) = bc.tariff {
+                match tariff {
+                    TariffConfig::Flat {
+                        import_rate,
+                        export_rate,
+                    } => {
+                        check_finite("Solax-BatteryControl.tariff.import_rate", *import_rate)?;
+                        check_finite("Solax-BatteryControl.tariff.export_rate", *export_rate)?;
+                    }
+                    TariffConfig::Tou { periods } => {
+                        for (idx, p) in periods.iter().enumerate() {
+                            check_finite(
+                                &format!(
+                                    "Solax-BatteryControl.tariff.periods[{}].import_rate",
+                                    idx
+                                ),
+                                p.import_rate,
+                            )?;
+                            check_finite(
+                                &format!(
+                                    "Solax-BatteryControl.tariff.periods[{}].export_rate",
+                                    idx
+                                ),
+                                p.export_rate,
+                            )?;
+                        }
+                    }
+                    TariffConfig::Amber {
+                        low_price_threshold,
+                        high_price_threshold,
+                        high_price_floor,
+                        ..
+                    } => {
+                        check_finite(
+                            "Solax-BatteryControl.tariff.low_price_threshold",
+                            *low_price_threshold,
+                        )?;
+                        check_finite(
+                            "Solax-BatteryControl.tariff.high_price_threshold",
+                            *high_price_threshold,
+                        )?;
+                        if let Some(floor) = high_price_floor {
+                            check_finite("Solax-BatteryControl.tariff.high_price_floor", *floor)?;
+                        }
+                    }
+                }
+            }
+            if let Some(ref demand) = bc.demand {
+                check_non_negative_finite("Solax-BatteryControl.demand.rate", demand.rate)?;
+            }
+            if let Some(ref eh) = bc.evolved_heuristic {
+                validate_evolved_heuristic("Solax-BatteryControl.evolved_heuristic", eh)?;
+            }
+            if let Some(ref monthly) = bc.evolved_heuristic_monthly {
+                for (month, eh) in monthly {
+                    validate_evolved_heuristic(
+                        &format!("Solax-BatteryControl.evolved_heuristic_monthly.{}", month),
+                        eh,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let content = fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
+        config.validate()?;
         Ok(config)
     }
 
     pub fn load_from_db(db_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         match crate::database::load_config_from_db(db_path) {
-            Ok(config) => Ok(config),
+            Ok(config) => {
+                config.validate()?;
+                Ok(config)
+            }
             Err(e) => {
                 if Path::new("config.toml").exists() {
                     println!("Seeding SQLite database from config.toml...");
@@ -646,6 +977,13 @@ impl Config {
                 }
             }
         }
+        if let Some(ref fox) = self.foxess_modbus {
+            for k in &fox.inverters {
+                if !list.contains(k) {
+                    list.push(k.clone());
+                }
+            }
+        }
         list
     }
 
@@ -656,6 +994,7 @@ impl Config {
             solax_modbus: None,
             solax_g4_modbus: None,
             solax_g3_modbus: None,
+            foxess_modbus: None,
             sdm630_modbus_v2: None,
             dtsu666: None,
             mqtt_power_meter: None,
@@ -670,6 +1009,7 @@ impl Config {
                 password: None,
                 home_assistant_discovery: Some(true),
                 home_assistant_prefix: Some("homeassistant".to_string()),
+                ..Default::default()
             }),
             battery_control: None,
             mqtt_inverter: None,
@@ -708,6 +1048,37 @@ inverters = ["solax-x1", "solax-x2", "solax-x3"]
         assert!(config.solax_g3_modbus.is_some());
         let g3 = config.solax_g3_modbus.unwrap();
         assert_eq!(g3.inverters.len(), 3);
+    }
+
+    #[test]
+    fn test_foxess_modbus_config() {
+        let config_str = r#"
+[Foxess-Modbus]
+poll_period = 2
+timeout = 3.0
+slave_id = 247
+model = "modern"
+inverters = ["foxess1"]
+hostnames = ["192.168.1.150:502"]
+"#;
+        let config: Config = toml::from_str(config_str).unwrap();
+        assert!(config.foxess_modbus.is_some());
+        let fox = config.foxess_modbus.as_ref().unwrap();
+        assert_eq!(fox.poll_period, 2.0);
+        assert_eq!(fox.timeout, 3.0);
+        assert_eq!(fox.slave_id, Some(247));
+        assert_eq!(fox.model, Some("modern".to_string()));
+        assert_eq!(fox.inverters, vec!["foxess1".to_string()]);
+        assert_eq!(fox.hostnames, Some(vec!["192.168.1.150:502".to_string()]));
+
+        // Test inverter list helper
+        let mut list = Vec::new();
+        if let Some(ref f) = config.foxess_modbus {
+            for k in &f.inverters {
+                list.push(k.clone());
+            }
+        }
+        assert_eq!(list, vec!["foxess1"]);
     }
 
     #[test]
@@ -974,6 +1345,7 @@ topic_energy_total = "emon/aurora/total"
             password: None,
             home_assistant_discovery: Some(false),
             home_assistant_prefix: None,
+            ..Default::default()
         });
 
         modified_config.save_to_db(temp_db_path).unwrap();
@@ -1021,5 +1393,41 @@ topic_energy_total = "emon/aurora/total"
         assert!(load_res.is_err());
 
         let _ = std::fs::remove_file(corrupt_path);
+    }
+
+    #[test]
+    fn test_config_rejects_non_finite_and_invalid_bounds() {
+        let mut cfg = Config::default_empty();
+        assert!(cfg.validate().is_ok());
+
+        cfg.solax_modbus = Some(SolaxModbusConfig {
+            poll_period: f64::NAN,
+            timeout: 5.0,
+            power_budget_avg_samples: None,
+            installer_password: None,
+            inverters: vec!["solax1".to_string()],
+            hostnames: None,
+        });
+        assert!(cfg.validate().is_err());
+
+        cfg.solax_modbus.as_mut().unwrap().poll_period = 0.0;
+        assert!(cfg.validate().is_err());
+
+        cfg.solax_modbus.as_mut().unwrap().poll_period = 10.0;
+        cfg.solax_modbus.as_mut().unwrap().timeout = f64::INFINITY;
+        assert!(cfg.validate().is_err());
+
+        cfg.solax_modbus.as_mut().unwrap().timeout = -1.0;
+        assert!(cfg.validate().is_err());
+
+        cfg.solax_modbus.as_mut().unwrap().timeout = 5.0;
+        assert!(cfg.validate().is_ok());
+
+        cfg.location = Some(LocationConfig {
+            latitude: 95.0,
+            longitude: 150.0,
+            arrays: vec![],
+        });
+        assert!(cfg.validate().is_err());
     }
 }

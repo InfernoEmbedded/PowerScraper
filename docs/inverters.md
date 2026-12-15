@@ -144,3 +144,42 @@ SolaX encodes hardware generation, phase count, and series type in the leading c
 | **`H1...`** / **`H3...`** | **Gen 4 (G4)** | X1-Hybrid / X3-Hybrid Gen 4 | `Solax-G4-Modbus` | `0x007C` (Enable=1), `0x0088` (Timeout=30), `0x007E` (Power Int32) |
 | **`X3...`** / **`MIC...`** | Grid-Tied | X3-Mic / X1-Boost (No Battery) | `Solax-Modbus` | N/A (String Inverters) |
 
+---
+
+## 7. FoxESS Modbus Driver
+
+The `Foxess-Modbus` driver supports communication with FoxESS hybrid and AC-coupled storage inverters (H1, AC1, AIO-H1, H3, H3-Pro, H3-Smart, KH, and H1-G2) over Modbus TCP (via RS485-to-Ethernet gateway) or Modbus RTU serial.
+
+For complete register mappings and protocol specifications, see [docs/foxess_modbus_protocol.md](file:///home/deece/watt-home/src/PowerScraper/docs/foxess_modbus_protocol.md).
+
+### Architecture Auto-Detection
+The driver automatically detects or can be explicitly configured for the inverter's architecture family:
+- **`modern`**: For H3-Pro, H3-Smart, KH, and H1-G2 inverters (queries holding registers across `30000..49000`).
+- **`classic`**: For H1-G1, AC1, AIO-H1, and H3-G1 (queries input registers `0x04` at `11000..` with fallback to holding registers `31000..`).
+- **`auto`** (default): Dynamically probes modern BMS SoC register `37612` followed by classic registers to auto-configure.
+
+### Small Register Spans & Pacing
+To prevent microcontroller FIFO buffer overflow on FoxESS hardware, all telemetry reads are partitioned into chunks of $\le 8$ registers with a $40\text{ ms}$ inter-frame delay.
+
+### Remote Battery Power Control
+PowerScraper commands charging and discharging through a watchdog heartbeat:
+- **Modern Architecture**:
+  - `46001`: Write `0x0005` (Enable battery control)
+  - `46002`: Write `30` (30s watchdog interval)
+  - `46003` & `46004`: Write active power command (`int32` little-endian Watts, where negative = charge, positive = discharge)
+- **Classic Architecture**:
+  - `44000`: Write `1` (Enable remote control)
+  - `44001`: Write `30` (30s watchdog interval)
+  - `44002`: Write active power command (signed Watts)
+
+### Configuration Example
+```toml
+[Foxess-Modbus]
+poll_period = 2.0
+timeout = 5.0
+slave_id = 247
+model = "auto"
+inverters = ["foxess1"]
+hostnames = ["192.168.1.150:502"]
+```
+

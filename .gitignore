@@ -18,3 +18,6 @@ config.toml.orig
 *.profraw
 cov.profdata
 
+dist/*.deb
+config_backup_*.json
+

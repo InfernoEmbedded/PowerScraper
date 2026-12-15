@@ -1,6 +1,4 @@
 use crate::config::{MqttBrokerConfig, SolaxModbusConfig};
-use crate::mqtt_helper::create_mqtt_client;
-use rumqttc::{Event, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -21,6 +19,29 @@ async fn resolve_address(host: &str) -> std::io::Result<std::net::SocketAddr> {
     }
 }
 
+async fn io_with_timeout<F, T>(
+    io_timeout: Duration,
+    cancel_token: &CancellationToken,
+    fut: F,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    tokio::select! {
+        _ = cancel_token.cancelled() => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Cancelled",
+        )),
+        res = tokio::time::timeout(io_timeout, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Operation timed out",
+            )),
+        },
+    }
+}
+
 pub async fn run_solax_modbus_driver(
     inverter_name: String,
     hostname: String,
@@ -29,107 +50,79 @@ pub async fn run_solax_modbus_driver(
     tx_telemetry: tokio::sync::mpsc::Sender<crate::dispatch_manager::TelemetryBatch>,
     cancel_token: CancellationToken,
 ) {
-    let base_topic = mqtt_config
-        .base_topic
-        .clone()
-        .unwrap_or_else(|| "sensors".to_string());
-    let client_id = format!("powerscraper-modbus-{}", inverter_name);
-    let (mqtt_client, mut eventloop) = create_mqtt_client(&client_id, &mqtt_config);
-
     let ctx_opt: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
     let requested_battery_power = Arc::new(Mutex::new(0i32));
+
+    let io_timeout = if config.timeout.is_finite() && config.timeout > 0.0 {
+        Duration::from_secs_f64(config.timeout)
+    } else {
+        eprintln!(
+            "[SolaxModbus Log] Driver [{}] invalid timeout {}, falling back to 5.0s",
+            inverter_name, config.timeout
+        );
+        Duration::from_secs_f64(5.0)
+    };
 
     // Handle handshake if installer_password is configured
     if let Some(password) = config.installer_password {
         let mut lock = ctx_opt.lock().await;
-        if let Ok(addr) = resolve_address(&hostname).await {
-            if let Ok(mut ctx) = tcp::connect(addr).await {
-                let _ = ctx.write_single_register(0x00, password).await;
-                *lock = Some(ctx);
-            }
-        }
-    }
-
-    // Subscribe to command topic
-    let command_topic = format!("{}/{}/command/charge_battery", base_topic, inverter_name);
-    if let Err(e) = mqtt_client
-        .subscribe(&command_topic, QoS::AtLeastOnce)
-        .await
-    {
-        println!(
-            "Driver [{}] failed to subscribe to command topic: {}",
-            inverter_name, e
-        );
-    }
-
-    // Publish Home Assistant auto-discovery for charge_battery command
-    crate::mqtt_helper::publish_home_assistant_discovery(
-        &mqtt_client,
-        &mqtt_config,
-        &inverter_name,
-        "charge_battery",
-        true,
-    )
-    .await;
-
-    // Spawn MQTT handler task
-    let req_power_clone = requested_battery_power.clone();
-    let inverter_name_clone = inverter_name.clone();
-    let cancel_token_clone = cancel_token.clone();
-    let mqtt_client_clone = mqtt_client.clone();
-    let command_topic_clone = command_topic.clone();
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = cancel_token_clone.cancelled() => break,
-                res = eventloop.poll() => {
-                    match res {
-                        Ok(notification) => {
-                            match notification {
-                                Event::Incoming(Packet::ConnAck(_)) => {
-                                    if let Err(e) = mqtt_client_clone
-                                        .subscribe(&command_topic_clone, QoS::AtLeastOnce)
-                                        .await
-                                    {
-                                        eprintln!(
-                                            "Driver [{}] failed to re-subscribe to command topic on ConnAck: {}",
-                                            inverter_name_clone, e
-                                        );
-                                    }
-                                }
-                                Event::Incoming(Packet::Publish(publish)) => {
-                                    if publish.topic == command_topic_clone {
-                                        let payload = String::from_utf8_lossy(&publish.payload);
-                                        if let Ok(power) = payload.trim().parse::<i32>() {
-                                            *req_power_clone.lock().await = power;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            println!(
-                                "Driver [{}] MQTT eventloop error: {}",
-                                inverter_name_clone, e
+        match io_with_timeout(io_timeout, &cancel_token, resolve_address(&hostname)).await {
+            Ok(addr) => {
+                match io_with_timeout(io_timeout, &cancel_token, tcp::connect(addr)).await {
+                    Ok(mut ctx) => {
+                        if let Err(e) = io_with_timeout(
+                            io_timeout,
+                            &cancel_token,
+                            ctx.write_single_register(0x00, password),
+                        )
+                        .await
+                        {
+                            eprintln!(
+                                "[SolaxModbus Log] Driver [{}] handshake unlock write (0x00) failed: {}",
+                                inverter_name, e
                             );
-                            tokio::select! {
-                                _ = cancel_token_clone.cancelled() => break,
-                                _ = sleep(Duration::from_millis(500)) => {}
-                            }
                         }
+                        *lock = Some(ctx);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[SolaxModbus Log] Driver [{}] handshake connect failed: {}",
+                            inverter_name, e
+                        );
                     }
                 }
             }
+            Err(e) => {
+                eprintln!(
+                    "[SolaxModbus Log] Driver [{}] handshake resolve failed: {}",
+                    inverter_name, e
+                );
+            }
         }
-    });
+    }
+
+    crate::drivers::modbus_common::spawn_inverter_command_listener(
+        "SolaxModbus Log",
+        "powerscraper-modbus",
+        inverter_name.clone(),
+        mqtt_config,
+        requested_battery_power.clone(),
+        cancel_token.clone(),
+    )
+    .await;
 
     // Main poll loop
     let mut power_budgets = VecDeque::new();
     let avg_samples = config.power_budget_avg_samples.unwrap_or(30);
-    let poll_interval = Duration::from_secs_f64(config.poll_period);
-    let mut discovered_metrics = std::collections::HashSet::new();
+    let poll_interval = if config.poll_period.is_finite() && config.poll_period > 0.0 {
+        Duration::from_secs_f64(config.poll_period)
+    } else {
+        eprintln!(
+            "[SolaxModbus Log] Driver [{}] invalid poll_period {}, falling back to 1.0s",
+            inverter_name, config.poll_period
+        );
+        Duration::from_secs_f64(1.0)
+    };
     let mut consecutive_errors = 0u32;
     let mut last_written_power: Option<i32> = None;
     let mut last_write_time: Option<std::time::Instant> = None;
@@ -143,23 +136,53 @@ pub async fn run_solax_modbus_driver(
         let read_res = {
             let mut lock = ctx_opt.lock().await;
             if lock.is_none() {
-                match resolve_address(&hostname).await {
-                    Ok(addr) => match tcp::connect(addr).await {
-                        Ok(mut ctx) => {
-                            let pwd = config.installer_password.unwrap_or(2014);
-                            let _ = ctx.write_single_register(0x00, pwd).await;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                match io_with_timeout(io_timeout, &cancel_token, resolve_address(&hostname)).await {
+                    Ok(addr) => {
+                        match io_with_timeout(io_timeout, &cancel_token, tcp::connect(addr)).await {
+                            Ok(mut ctx) => {
+                                let pwd = config.installer_password.unwrap_or(2014);
+                                if let Err(e) = io_with_timeout(
+                                    io_timeout,
+                                    &cancel_token,
+                                    ctx.write_single_register(0x00, pwd),
+                                )
+                                .await
+                                {
+                                    eprintln!(
+                                        "[SolaxModbus Log] Driver [{}] unlock write (0x00) failed: {}",
+                                        inverter_name, e
+                                    );
+                                }
+                                tokio::select! {
+                                    _ = cancel_token.cancelled() => {}
+                                    _ = sleep(Duration::from_millis(100)) => {}
+                                }
 
-                            let _ = ctx.write_single_register(0x51, 1).await;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                if let Err(e) = io_with_timeout(
+                                    io_timeout,
+                                    &cancel_token,
+                                    ctx.write_single_register(0x51, 1),
+                                )
+                                .await
+                                {
+                                    eprintln!(
+                                        "[SolaxModbus Log] Driver [{}] init write (0x51) failed: {}",
+                                        inverter_name, e
+                                    );
+                                }
+                                tokio::select! {
+                                    _ = cancel_token.cancelled() => {}
+                                    _ = sleep(Duration::from_millis(100)) => {}
+                                }
 
-                            *lock = Some(ctx);
-                            consecutive_errors = 0;
+                                *lock = Some(ctx);
+                                consecutive_errors = 0;
+                            }
+                            Err(e) => {
+                                println!("Driver [{}] failed to connect: {}", inverter_name, e);
+                            }
                         }
-                        Err(e) => {
-                            println!("Driver [{}] failed to connect: {}", inverter_name, e);
-                        }
-                    },
+                    }
                     Err(e) => {
                         println!("Driver [{}] failed to resolve: {}", inverter_name, e);
                     }
@@ -170,9 +193,29 @@ pub async fn run_solax_modbus_driver(
                     crate::web_server::pop_pending_modbus_write(&inverter_name)
                 {
                     let pwd = config.installer_password.unwrap_or(2014);
-                    let _ = ctx.write_single_register(0x00, pwd).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if let Err(e) = ctx.write_single_register(reg, val).await {
+                    if let Err(e) = io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.write_single_register(0x00, pwd),
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "[SolaxModbus Log] Driver [{}] manual write unlock (0x00) failed: {}",
+                            inverter_name, e
+                        );
+                    }
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => break,
+                        _ = sleep(Duration::from_millis(50)) => {}
+                    }
+                    if let Err(e) = io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.write_single_register(reg, val),
+                    )
+                    .await
+                    {
                         eprintln!(
                             "[SolaxModbus Log] Driver [{}] manual write ({:#06x}, {}) failed: {}",
                             inverter_name, reg, val, e
@@ -193,30 +236,94 @@ pub async fn run_solax_modbus_driver(
                 };
 
                 let mut write_failed = false;
-                if needs_update {
-                    last_written_power = Some(req_power);
-                    last_write_time = Some(std::time::Instant::now());
-
+                if needs_update && !cancel_token.is_cancelled() {
                     // Gen 2 SK-SU Protocol: Write power target to register 0x0051 (positive = charge, negative = discharge)
                     // and trigger execution via register 0x0090 = 1
-                    let power_u16 = (req_power as i16) as u16;
-                    if let Err(e) = ctx.write_single_register(0x51, power_u16).await {
+                    let power_u16 =
+                        (req_power.clamp(i16::MIN as i32, i16::MAX as i32) as i16) as u16;
+                    if let Err(e) = io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.write_single_register(0x51, power_u16),
+                    )
+                    .await
+                    {
                         eprintln!(
                             "[SolaxModbus Log] Driver [{}] write_single_register(0x51, {}) failed: {}",
                             inverter_name, req_power, e
                         );
                         write_failed = true;
                     } else if req_power != 0 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        let _ = ctx.write_single_register(0x90, 1).await;
+                        tokio::select! {
+                            _ = cancel_token.cancelled() => { write_failed = true; }
+                            _ = sleep(Duration::from_millis(100)) => {}
+                        }
+                        if !write_failed {
+                            if let Err(e) = io_with_timeout(
+                                io_timeout,
+                                &cancel_token,
+                                ctx.write_single_register(0x90, 1),
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "[SolaxModbus Log] Driver [{}] write_single_register(0x90, 1) failed: {}",
+                                    inverter_name, e
+                                );
+                                write_failed = true;
+                            }
+                        }
+                    }
+
+                    if !write_failed {
+                        last_written_power = Some(req_power);
+                        last_write_time = Some(std::time::Instant::now());
                     }
                 }
 
-                let r_a = ctx.read_input_registers(0, 0x27).await;
-                let r_b = ctx.read_input_registers(0x40, 0x1E).await;
-                let r_h1 = ctx.read_holding_registers(0x0015, 17).await.ok();
-                let r_h2 = ctx.read_holding_registers(0x008B, 23).await.ok();
-                let r_h3 = ctx.read_holding_registers(0x00B4, 35).await.ok();
+                let r_a =
+                    io_with_timeout(io_timeout, &cancel_token, ctx.read_input_registers(0, 0x27))
+                        .await;
+                let r_b = if r_a.is_ok() && !cancel_token.is_cancelled() {
+                    io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.read_input_registers(0x40, 0x1E),
+                    )
+                    .await
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "Skipped after r_a failure",
+                    ))
+                };
+
+                let mut r_h1 = None;
+                let mut r_h2 = None;
+                let mut r_h3 = None;
+                if r_a.is_ok() && r_b.is_ok() && !cancel_token.is_cancelled() {
+                    for (addr, count, slot) in [
+                        (0x0015u16, 17u16, &mut r_h1),
+                        (0x008Bu16, 23u16, &mut r_h2),
+                        (0x00B4u16, 35u16, &mut r_h3),
+                    ] {
+                        match io_with_timeout(
+                            io_timeout,
+                            &cancel_token,
+                            ctx.read_holding_registers(addr, count),
+                        )
+                        .await
+                        {
+                            Ok(regs) => *slot = Some(regs),
+                            Err(e) => {
+                                eprintln!(
+                                    "[SolaxModbus Log] Driver [{}] failed to read holding registers ({:#06x}, {}): {}",
+                                    inverter_name, addr, count, e
+                                );
+                            }
+                        }
+                    }
+                }
 
                 if write_failed {
                     *lock = None;
@@ -312,7 +419,7 @@ pub async fn run_solax_modbus_driver(
                         inv.last_updated = Some(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
+                                .unwrap_or_default()
                                 .as_secs(),
                         );
                     }
@@ -342,26 +449,12 @@ pub async fn run_solax_modbus_driver(
                             timestamp: chrono::Utc::now().timestamp(),
                             metrics: numeric_metrics,
                         };
-                        let _ = tx_telemetry.try_send(batch);
-                    }
-
-                    for (metric, val) in vals {
-                        if !discovered_metrics.contains(&metric) {
-                            crate::mqtt_helper::publish_home_assistant_discovery(
-                                &mqtt_client,
-                                &mqtt_config,
-                                &inverter_name,
-                                &metric,
-                                false,
-                            )
-                            .await;
-                            discovered_metrics.insert(metric.clone());
+                        if let Err(e) = tx_telemetry.try_send(batch) {
+                            eprintln!(
+                                "[SolaxModbus Log] Driver [{}] failed to send telemetry batch: {}",
+                                inverter_name, e
+                            );
                         }
-
-                        let topic = format!("{}/{}/{}", base_topic, inverter_name, metric);
-                        let _ = mqtt_client
-                            .publish(&topic, QoS::AtMostOnce, false, val)
-                            .await;
                     }
                 }
             }
@@ -772,15 +865,30 @@ pub fn decipher_solax_v250_faults(
     if let Some(f) = mgr_fault {
         if f > 0 {
             let labels = [
-                "Internet IC Error (DM9000)",
-                "RTC Real-Time Clock Error",
-                "EEPROM IC Error",
-                "Inter-communication Error (CAN)",
-                "CT / Meter Connection Missing",
+                "Internet IC Error (DM9000)",       // Bit 0
+                "RTC Real-Time Clock Error",        // Bit 1
+                "EEPROM IC Error",                  // Bit 2
+                "Inter-communication Error (CAN)",  // Bit 3
+                "CT / Meter Connection Missing",    // Bit 4
+                "Battery Temp Low",                 // Bit 5
+                "Battery Temp High",                // Bit 6
+                "DSP Run Boot Fault",               // Bit 7
+                "Arc Self-Test Fault",              // Bit 8
+                "Meter Fault (CT/Meter Comm Loss)", // Bit 9
+                "Bypass Relay Fault",               // Bit 10
+                "Arc Hardware Fault",               // Bit 11
+                "Parallel Comm Fault",              // Bit 12
+                "Fan 1 Fault",                      // Bit 13
+                "Fan 2 Fault",                      // Bit 14
+                "Australian 2030.5 Com Timeout",    // Bit 15
             ];
-            for i in 0..5 {
+            for i in 0..16 {
                 if (f & (1u32 << i)) != 0 {
-                    errors.push(format!("Manager Error: {}", labels[i]));
+                    if i < labels.len() {
+                        errors.push(format!("Manager Error: {}", labels[i]));
+                    } else {
+                        errors.push(format!("Manager Error: Bit {}", i));
+                    }
                 }
             }
         }
@@ -839,5 +947,16 @@ mod tests {
         assert_eq!(parsed.get("Battery Capacity").unwrap(), "15");
         assert_eq!(parsed.get("Measured Power").unwrap(), "1000");
         assert_eq!(parsed.get("Requested Battery Power").unwrap(), "500");
+    }
+
+    #[test]
+    fn test_decipher_solax_v250_meter_fault() {
+        let (is_err, err_text) =
+            decipher_solax_v250_faults(3, Some(0), Some(0), Some(512), Some(0));
+        assert!(is_err);
+        assert!(err_text.is_some());
+        let msg = err_text.unwrap();
+        assert!(msg.contains("Run Mode: Fault Mode"));
+        assert!(msg.contains("Manager Error: Meter Fault (CT/Meter Comm Loss)"));
     }
 }

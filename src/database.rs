@@ -86,11 +86,13 @@ where
                 responder: Some(resp_tx),
             };
             if writer.tx.send(msg).is_ok() {
-                let is_in_tokio =
-                    std::panic::catch_unwind(|| tokio::runtime::Handle::try_current().is_ok())
-                        .unwrap_or(false);
+                let use_block_in_place = matches!(
+                    tokio::runtime::Handle::try_current(),
+                    Ok(handle)
+                        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
+                );
 
-                let recv_res = if is_in_tokio {
+                let recv_res = if use_block_in_place {
                     tokio::task::block_in_place(|| {
                         resp_rx.recv_timeout(std::time::Duration::from_secs(30))
                     })
@@ -111,28 +113,6 @@ where
     task(&mut conn)
 }
 
-fn execute_write_op_async_fire_forget<F>(db_path: &str, task: F)
-where
-    F: FnOnce(&mut rusqlite::Connection) -> Result<(), String> + Send + 'static,
-{
-    let writer_opt = DB_WRITER.lock().ok().and_then(|guard| guard.clone());
-    if let Some(ref writer) = writer_opt {
-        if writer.db_path == db_path {
-            let msg = DbWriteMessage {
-                task: Box::new(task),
-                responder: None,
-            };
-            let _ = writer.tx.send(msg);
-            return;
-        }
-    }
-
-    // Direct fallback if background writer thread is not initialized or db_path differs
-    if let Ok(mut conn) = open_db_conn(db_path) {
-        let _ = task(&mut conn);
-    }
-}
-
 pub fn push_pending_history_record(rec: HistoryRecord) {
     if let Ok(mut lock) = PENDING_HISTORY.lock() {
         lock.push(rec);
@@ -145,6 +125,8 @@ pub fn push_pending_history_records(records: impl IntoIterator<Item = HistoryRec
     }
 }
 
+const MAX_PENDING_HISTORY: usize = 500_000;
+
 pub fn flush_pending_history_to_db(db_path: &str, retention_days: Option<u32>) -> usize {
     let mut buffer = Vec::new();
     if let Ok(mut lock) = PENDING_HISTORY.lock() {
@@ -155,7 +137,21 @@ pub fn flush_pending_history_to_db(db_path: &str, retention_days: Option<u32>) -
     }
     let count = buffer.len();
     if !buffer.is_empty() {
-        flush_history_to_db(db_path, &mut buffer, retention_days);
+        if let Err(e) = flush_history_to_db_result(db_path, &mut buffer, retention_days) {
+            eprintln!(
+                "Failed to flush {} pending history records to '{}': {}; restoring buffer",
+                count, db_path, e
+            );
+            if let Ok(mut lock) = PENDING_HISTORY.lock() {
+                buffer.append(&mut *lock);
+                if buffer.len() > MAX_PENDING_HISTORY {
+                    let drop_count = buffer.len() - MAX_PENDING_HISTORY;
+                    buffer.drain(0..drop_count);
+                }
+                *lock = buffer;
+            }
+            return 0;
+        }
     }
     count
 }
@@ -314,10 +310,8 @@ pub fn load_config_from_db(db_path: &str) -> Result<Config, Box<dyn std::error::
     })?;
 
     let mut map = std::collections::HashMap::new();
-    for r in rows {
-        if let Ok((k, v)) = r {
-            map.insert(k, v);
-        }
+    for (k, v) in rows.flatten() {
+        map.insert(k, v);
     }
 
     if map.is_empty() {
@@ -683,9 +677,7 @@ pub fn flush_history_with_conn(
     if let Some(days) = retention_days {
         let mut should_prune = false;
         if let Ok(mut lock) = LAST_PRUNE.lock() {
-            if lock.map_or(true, |t| {
-                t.elapsed() >= std::time::Duration::from_secs(24 * 3600)
-            }) {
+            if lock.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(24 * 3600)) {
                 *lock = Some(std::time::Instant::now());
                 should_prune = true;
             }
@@ -709,14 +701,13 @@ pub fn flush_history_with_conn(
     Ok(())
 }
 
-/// Flushes a batch of in-memory telemetry records to the history table and prunes old records.
-pub fn flush_history_to_db(
+fn flush_history_to_db_result(
     db_path: &str,
     buffer: &mut Vec<HistoryRecord>,
     retention_days: Option<u32>,
-) {
+) -> Result<(), String> {
     if buffer.is_empty() {
-        return;
+        return Ok(());
     }
     let records = buffer.clone();
 
@@ -727,6 +718,16 @@ pub fn flush_history_to_db(
     if res.is_ok() {
         buffer.clear();
     }
+    res
+}
+
+/// Flushes a batch of in-memory telemetry records to the history table and prunes old records.
+pub fn flush_history_to_db(
+    db_path: &str,
+    buffer: &mut Vec<HistoryRecord>,
+    retention_days: Option<u32>,
+) {
+    let _ = flush_history_to_db_result(db_path, buffer, retention_days);
 }
 
 /// Queries recent price telemetry values.
@@ -735,7 +736,7 @@ pub fn get_price_history(
     topic: &str,
     since_timestamp: i64,
 ) -> Result<Vec<f64>, rusqlite::Error> {
-    let conn = open_db_conn(db_path)?;
+    let conn = open_db_conn_read_only(db_path)?;
     let mut stmt = conn.prepare(
         "SELECT h.value FROM telemetry_history h
          JOIN telemetry_topics t ON h.topic_id = t.id
@@ -743,17 +744,15 @@ pub fn get_price_history(
     )?;
     let rows = stmt.query_map(params![topic, since_timestamp], |row| row.get(0))?;
     let mut values = Vec::new();
-    for val in rows {
-        if let Ok(v) = val {
-            values.push(v);
-        }
+    for v in rows.flatten() {
+        values.push(v);
     }
     Ok(values)
 }
 
 /// Checks if any telemetry records exist for a topic after a given timestamp.
 pub fn check_telemetry_exists(db_path: &str, topic: &str, since_timestamp: i64) -> bool {
-    if let Ok(conn) = open_db_conn(db_path) {
+    if let Ok(conn) = open_db_conn_read_only(db_path) {
         conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM telemetry_history h
@@ -771,7 +770,7 @@ pub fn check_telemetry_exists(db_path: &str, topic: &str, since_timestamp: i64) 
 
 /// Gets the average value for a telemetry topic over a time range.
 pub fn get_avg_telemetry_value(db_path: &str, topic: &str, since_timestamp: i64) -> Option<f64> {
-    if let Ok(conn) = open_db_conn(db_path) {
+    if let Ok(conn) = open_db_conn_read_only(db_path) {
         conn.query_row(
             "SELECT AVG(h.value) FROM telemetry_history h
              JOIN telemetry_topics t ON h.topic_id = t.id
@@ -792,7 +791,7 @@ pub fn get_telemetry_history(
     topic: &str,
     since_timestamp: i64,
 ) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
-    let conn = open_db_conn(db_path)?;
+    let conn = open_db_conn_read_only(db_path)?;
     let mut stmt = conn.prepare(
         "SELECT h.timestamp, h.value FROM telemetry_history h
          JOIN telemetry_topics t ON h.topic_id = t.id
@@ -802,10 +801,8 @@ pub fn get_telemetry_history(
         Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
     })?;
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(val) = r {
-            records.push(val);
-        }
+    for val in rows.flatten() {
+        records.push(val);
     }
     Ok(records)
 }
@@ -815,7 +812,7 @@ pub fn get_all_telemetry_since(
     db_path: &str,
     since_timestamp: i64,
 ) -> Result<Vec<(i64, String, f64)>, rusqlite::Error> {
-    let conn = open_db_conn(db_path)?;
+    let conn = open_db_conn_read_only(db_path)?;
     let mut stmt = conn.prepare(
         "SELECT h.timestamp, t.topic, h.value FROM telemetry_history h
          JOIN telemetry_topics t ON h.topic_id = t.id
@@ -829,12 +826,51 @@ pub fn get_all_telemetry_since(
         ))
     })?;
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(val) = r {
-            records.push(val);
-        }
+    for val in rows.flatten() {
+        records.push(val);
     }
     Ok(records)
+}
+
+/// Streams all telemetry records since a given timestamp without materializing them into a Vec.
+pub fn stream_telemetry_since<F>(
+    db_path: &str,
+    since_ts: i64,
+    mut callback: F,
+) -> Result<(), rusqlite::Error>
+where
+    F: FnMut(i64, &str, f64),
+{
+    let conn = open_db_conn_read_only(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT h.timestamp, t.topic, h.value FROM telemetry_history h
+         JOIN telemetry_topics t ON h.topic_id = t.id
+         WHERE h.timestamp >= ?1 ORDER BY h.timestamp ASC",
+    )?;
+    let rows = stmt.query_map(params![since_ts], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (ts, topic, val) = row?;
+        callback(ts, &topic, val);
+    }
+    Ok(())
+}
+
+/// Returns all known telemetry topic names ordered alphabetically.
+pub fn get_all_topic_names(db_path: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let conn = open_db_conn_read_only(db_path)?;
+    let mut stmt = conn.prepare("SELECT topic FROM telemetry_topics ORDER BY topic ASC")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut topics = Vec::new();
+    for row in rows {
+        topics.push(row?);
+    }
+    Ok(topics)
 }
 
 /// Queries all telemetry records in a specific window range.
@@ -843,7 +879,7 @@ pub fn get_all_telemetry_in_range(
     start_ts: i64,
     end_ts: i64,
 ) -> Result<Vec<(i64, String, f64)>, rusqlite::Error> {
-    let conn = open_db_conn(db_path)?;
+    let conn = open_db_conn_read_only(db_path)?;
     let mut stmt = conn.prepare(
         "SELECT h.timestamp, t.topic, h.value FROM telemetry_history h
          JOIN telemetry_topics t ON h.topic_id = t.id
@@ -857,10 +893,8 @@ pub fn get_all_telemetry_in_range(
         ))
     })?;
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(val) = r {
-            records.push(val);
-        }
+    for val in rows.flatten() {
+        records.push(val);
     }
     Ok(records)
 }
@@ -936,43 +970,41 @@ pub fn decimate_telemetry_records(
     result
 }
 
-/// Queries telemetry records in a specific window range, with optional topic filtering.
-pub fn get_telemetry_in_range_filtered(
-    db_path: &str,
-    start_ts: i64,
-    end_ts: i64,
-    topics: Option<&[String]>,
-) -> Result<Vec<(i64, String, f64)>, rusqlite::Error> {
-    let conn = open_db_conn(db_path)?;
+const SQLITE_IN_CHUNK_SIZE: usize = 900;
 
-    // 1. Resolve matching topic_id -> topic string mappings from dictionary table
+/// Resolves matching `topic_id -> topic` mappings from `telemetry_topics`, chunking `IN (...)`
+/// clauses to stay well below SQLite's `SQLITE_MAX_VARIABLE_NUMBER` limit.
+fn resolve_topic_map(
+    conn: &rusqlite::Connection,
+    topics: Option<&[String]>,
+) -> Result<std::collections::HashMap<i64, String>, rusqlite::Error> {
     let mut topic_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
     if let Some(topic_list) = topics {
         if !topic_list.is_empty() {
-            let placeholders = vec!["?"; topic_list.len()].join(",");
-            let sql = format!(
-                "SELECT id, topic FROM telemetry_topics WHERE topic IN ({})",
-                placeholders
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            for t in topic_list {
-                params_vec.push(Box::new(t.clone()));
-            }
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                params_vec.iter().map(|p| p.as_ref()).collect();
-            let rows = stmt.query_map(params_refs.as_slice(), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                if let Ok((id, top)) = r {
+            for chunk in topic_list.chunks(SQLITE_IN_CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT id, topic FROM telemetry_topics WHERE topic IN ({})",
+                    placeholders
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len());
+                for t in chunk {
+                    params_vec.push(Box::new(t.clone()));
+                }
+                let params_refs: Vec<&dyn rusqlite::ToSql> =
+                    params_vec.iter().map(|p| p.as_ref()).collect();
+                let rows = stmt.query_map(params_refs.as_slice(), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for (id, top) in rows.flatten() {
                     topic_map.insert(id, top);
                 }
             }
         }
     }
 
-    if topic_map.is_empty() && (topics.is_none() || topics.map_or(false, |t| t.is_empty())) {
+    if topic_map.is_empty() && (topics.is_none() || topics.is_some_and(|t| t.is_empty())) {
         let default_fields = [
             "PV1 Power",
             "PV2 Power",
@@ -1005,12 +1037,25 @@ pub fn get_telemetry_in_range_filtered(
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
-        for r in rows {
-            if let Ok((id, top)) = r {
-                topic_map.insert(id, top);
-            }
+        for (id, top) in rows.flatten() {
+            topic_map.insert(id, top);
         }
     }
+
+    Ok(topic_map)
+}
+
+/// Queries telemetry records in a specific window range, with optional topic filtering.
+pub fn get_telemetry_in_range_filtered(
+    db_path: &str,
+    start_ts: i64,
+    end_ts: i64,
+    topics: Option<&[String]>,
+) -> Result<Vec<(i64, String, f64)>, rusqlite::Error> {
+    let conn = open_db_conn_read_only(db_path)?;
+
+    // 1. Resolve matching topic_id -> topic string mappings from dictionary table
+    let topic_map = resolve_topic_map(&conn, topics)?;
 
     if topic_map.is_empty() {
         return Ok(Vec::new());
@@ -1019,32 +1064,33 @@ pub fn get_telemetry_in_range_filtered(
     // 2. Query telemetry_history directly using topic_id IN (...) AND timestamp range
     // SQLite uses the WITHOUT ROWID PRIMARY KEY (topic_id, timestamp) index for instant range seeks
     let topic_ids: Vec<i64> = topic_map.keys().copied().collect();
-    let placeholders = vec!["?"; topic_ids.len()].join(",");
-    let sql = format!(
-        "SELECT timestamp, topic_id, value FROM telemetry_history WHERE topic_id IN ({}) AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC",
-        placeholders
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    for id in &topic_ids {
-        params_vec.push(Box::new(*id));
-    }
-    params_vec.push(Box::new(start_ts));
-    params_vec.push(Box::new(end_ts));
-
-    let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_refs.as_slice(), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, f64>(2)?,
-        ))
-    })?;
-
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok((ts, tid, val)) = r {
+    for chunk in topic_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT timestamp, topic_id, value FROM telemetry_history WHERE topic_id IN ({}) AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC",
+            placeholders
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len() + 2);
+        for id in chunk {
+            params_vec.push(Box::new(*id));
+        }
+        params_vec.push(Box::new(start_ts));
+        params_vec.push(Box::new(end_ts));
+
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            params_vec.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })?;
+
+        for (ts, tid, val) in rows.flatten() {
             if let Some(top_str) = topic_map.get(&tid) {
                 records.push((ts, top_str.clone(), val));
             }
@@ -1055,6 +1101,9 @@ pub fn get_telemetry_in_range_filtered(
     Ok(records)
 }
 
+/// Profiled decimated telemetry query result: `(records, total_scanned, query_ms, decimate_ms)`.
+pub type DecimatedTelemetryProfile = (Vec<(i64, String, f64)>, usize, f64, f64);
+
 /// Queries and decimates telemetry records in a specific window range, returning timing profiling data.
 pub fn get_decimated_telemetry_in_range_profiled(
     db_path: &str,
@@ -1062,76 +1111,12 @@ pub fn get_decimated_telemetry_in_range_profiled(
     end_ts: i64,
     max_pixels: usize,
     topics: Option<&[String]>,
-) -> Result<(Vec<(i64, String, f64)>, usize, f64, f64), rusqlite::Error> {
+) -> Result<DecimatedTelemetryProfile, rusqlite::Error> {
     let t0 = std::time::Instant::now();
     let conn = open_db_conn_read_only(db_path)?;
 
     // 1. Resolve matching topic_id -> topic string mappings from dictionary table
-    let mut topic_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    if let Some(topic_list) = topics {
-        if !topic_list.is_empty() {
-            let placeholders = vec!["?"; topic_list.len()].join(",");
-            let sql = format!(
-                "SELECT id, topic FROM telemetry_topics WHERE topic IN ({})",
-                placeholders
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            for t in topic_list {
-                params_vec.push(Box::new(t.clone()));
-            }
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                params_vec.iter().map(|p| p.as_ref()).collect();
-            let rows = stmt.query_map(params_refs.as_slice(), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                if let Ok((id, top)) = r {
-                    topic_map.insert(id, top);
-                }
-            }
-        }
-    }
-
-    if topic_map.is_empty() && (topics.is_none() || topics.map_or(false, |t| t.is_empty())) {
-        let default_fields = [
-            "PV1 Power",
-            "PV2 Power",
-            "PV Power",
-            "Solar Power",
-            "Battery Capacity",
-            "Battery SOC",
-            "SOC",
-            "Battery Power",
-            "Total active power",
-            "Grid Power",
-            "Grid Power (P1)",
-            "Grid Power (P2)",
-            "Grid Power (P3)",
-            "Measured Power",
-            "Usage",
-        ];
-        let placeholders = vec!["?"; default_fields.len()].join(",");
-        let sql = format!(
-            "SELECT id, topic FROM telemetry_topics WHERE field IN ({})",
-            placeholders
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        for f in default_fields {
-            params_vec.push(Box::new(f));
-        }
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(params_refs.as_slice(), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            if let Ok((id, top)) = r {
-                topic_map.insert(id, top);
-            }
-        }
-    }
+    let topic_map = resolve_topic_map(&conn, topics)?;
 
     if topic_map.is_empty() {
         let db_dur = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1232,7 +1217,7 @@ pub fn get_decimated_telemetry_in_range(
 
 /// Queries the maximum value for a telemetry topic since a given timestamp.
 pub fn get_monthly_peak_draw(db_path: &str, topic: &str, since_timestamp: i64) -> f64 {
-    if let Ok(conn) = open_db_conn(db_path) {
+    if let Ok(conn) = open_db_conn_read_only(db_path) {
         conn.query_row(
             "SELECT MAX(h.value) FROM telemetry_history h
              JOIN telemetry_topics t ON h.topic_id = t.id
@@ -1300,10 +1285,8 @@ pub fn load_solar_forecast_range(
         Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
     })?;
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(val) = r {
-            records.push(val);
-        }
+    for val in rows.flatten() {
+        records.push(val);
     }
     Ok(records)
 }
@@ -1331,10 +1314,8 @@ pub fn get_telemetry_history_multiple_topics(
         ))
     })?;
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(val) = r {
-            records.push(val);
-        }
+    for val in rows.flatten() {
+        records.push(val);
     }
     Ok(records)
 }
@@ -1455,7 +1436,7 @@ mod tests {
         // load_config_from_db should detect settings table, migrate to config_kv, and drop settings
         let loaded =
             load_config_from_db(db_path).expect("failed to load and migrate legacy settings");
-        assert_eq!(loaded.solax_g3_modbus.is_some(), true);
+        assert!(loaded.solax_g3_modbus.is_some());
 
         // Verify settings table was dropped and config_kv table contains rows
         let conn2 = open_db_conn(db_path).unwrap();
@@ -1467,7 +1448,7 @@ mod tests {
             )
             .map(|c| c > 0)
             .unwrap_or(false);
-        assert_eq!(has_settings, false);
+        assert!(!has_settings);
 
         let kv_count: i64 = conn2
             .query_row("SELECT count(*) FROM config_kv", [], |row| row.get(0))

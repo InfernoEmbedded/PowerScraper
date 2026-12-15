@@ -83,7 +83,7 @@ pub fn run_csv_import(db_path: &str, csv_path: &str) -> Result<(), Box<dyn Error
     for mapping in &mappings {
         println!(
             "  Column '{}' -> Topic '{}'",
-            &headers[mapping.index], &mapping.topic
+            &headers[mapping.index], mapping.topic
         );
     }
 
@@ -124,9 +124,9 @@ pub fn run_csv_import(db_path: &str, csv_path: &str) -> Result<(), Box<dyn Error
                 continue; // Missing values (empty cell) are ignored
             }
 
-            let value: f64 = match val_str.parse() {
-                Ok(v) => v,
-                Err(_) => continue, // Ignore invalid/non-numeric cells gracefully
+            let value: f64 = match val_str.parse::<f64>() {
+                Ok(v) if v.is_finite() => v,
+                _ => continue, // Ignore invalid/non-numeric or non-finite cells gracefully
             };
 
             batch.push((timestamp, mapping.topic.clone(), value));

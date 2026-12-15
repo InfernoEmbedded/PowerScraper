@@ -3,7 +3,35 @@ use crate::power_manager::SimulationResultModel;
 use chrono::{Datelike, Timelike};
 use std::collections::HashMap;
 
+fn is_pre_charge_active(
+    demand_window: Option<(chrono::NaiveTime, chrono::NaiveTime)>,
+    hour: u32,
+    eh_config: &crate::config::EvolvedHeuristicConfig,
+    day_solar_kwh: f64,
+    import_price: f64,
+    bat_soc: f64,
+    battery_capacity_kwh: f64,
+) -> bool {
+    let end_h = demand_window.map(|(start, _)| start.hour()).unwrap_or(15);
+    let pc_start = eh_config.pre_charge_start_hour;
+    let is_pre_charge_window = if pc_start <= end_h {
+        hour >= pc_start && hour < end_h
+    } else {
+        hour >= pc_start || hour < end_h
+    };
+    let effective_soc_limit = (eh_config.pre_charge_soc_limit
+        * (1.0 - day_solar_kwh * eh_config.forecast_solar_weight))
+        .max(0.0);
+    is_pre_charge_window
+        && import_price < eh_config.pre_charge_price_threshold
+        && (bat_soc / battery_capacity_kwh) < effective_soc_limit
+}
+
 pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
+    if !config.battery_capacity_kwh.is_finite() || config.battery_capacity_kwh <= 0.0 {
+        return SimulationResultModel::default();
+    }
+
     let mut evolved_peaks = HashMap::new();
     let mut bat_soc = config.battery_capacity_kwh * 0.5;
     let mut tracker = SimTracker::new();
@@ -11,6 +39,16 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
     for (idx, r) in records.iter().enumerate() {
         if idx % 100 == 0 {
             std::thread::yield_now();
+        }
+        if !r.duration_hours.is_finite()
+            || r.duration_hours <= 0.0
+            || !r.solar_power_w.is_finite()
+            || !r.load_power_w.is_finite()
+            || !r.import_price_cents.is_finite()
+            || !r.export_price_cents.is_finite()
+            || !r.day_solar_kwh.is_finite()
+        {
+            continue;
         }
         let month = r.dt_local.month();
         let eh_config = if let Some(ref monthly_map) = config.evolved_heuristic_monthly {
@@ -28,9 +66,9 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
         let import_price = r.import_price_cents;
         let export_price = r.export_price_cents;
 
-        let is_demand = config.demand_window.map_or(false, |(start, end)| {
-            is_time_in_window(now_time, start, end)
-        });
+        let is_demand = config
+            .demand_window
+            .is_some_and(|(start, end)| is_time_in_window(now_time, start, end));
         let current_month_peak = *evolved_peaks.get(&month_key).unwrap_or(&0.0);
 
         let mut charge_w = 0.0;
@@ -44,7 +82,7 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
                     / 0.95)
                     / r.duration_hours
                     * 1000.0;
-            charge_w = config.max_power_w.min(max_avail_charge);
+            charge_w = config.max_power_w.min(max_avail_charge.max(0.0));
         }
         // 2. High export price: dump to grid (arbitrage)
         else if export_price >= eh_config.tier2_export_dump_threshold
@@ -55,7 +93,7 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
                 let end_hour = end.hour() as i32;
                 hour_val >= 12 && hour_val < end_hour
             } else {
-                hour >= 12 && hour < 21
+                (12..21).contains(&hour)
             };
             let reserve_kwh = if export_price >= eh_config.tier2_export_dump_threshold {
                 eh_config.tier2_dump_reserve
@@ -68,41 +106,26 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
             if bat_soc > min_pct_limit {
                 let max_avail_discharge =
                     ((bat_soc - min_pct_limit).max(0.0) * 0.95) / r.duration_hours * 1000.0;
-                discharge_w = config.max_power_w.min(max_avail_discharge);
+                discharge_w = config.max_power_w.min(max_avail_discharge.max(0.0));
             }
         }
         // 3. Pre-charge window: top up using cheap grid
-        else if {
-            let is_pre_charge_window = if let Some((start, _)) = config.demand_window {
-                let start_h = start.hour();
-                let pc_start = eh_config.pre_charge_start_hour;
-                if pc_start <= start_h {
-                    hour >= pc_start && hour < start_h
-                } else {
-                    hour >= pc_start || hour < start_h
-                }
-            } else {
-                let pc_start = eh_config.pre_charge_start_hour;
-                if pc_start <= 15 {
-                    hour >= pc_start && hour < 15
-                } else {
-                    hour >= pc_start || hour < 15
-                }
-            };
-            let effective_soc_limit = (eh_config.pre_charge_soc_limit
-                * (1.0 - r.day_solar_kwh * eh_config.forecast_solar_weight))
-                .max(0.0);
-            is_pre_charge_window
-                && import_price < eh_config.pre_charge_price_threshold
-                && (bat_soc / config.battery_capacity_kwh) < effective_soc_limit
-        } {
+        else if is_pre_charge_active(
+            config.demand_window,
+            hour,
+            eh_config,
+            r.day_solar_kwh,
+            import_price,
+            bat_soc,
+            config.battery_capacity_kwh,
+        ) {
             let effective_soc_limit = (eh_config.pre_charge_soc_limit
                 * (1.0 - r.day_solar_kwh * eh_config.forecast_solar_weight))
                 .max(0.0);
             let target = config.battery_capacity_kwh * effective_soc_limit;
             let deficit = (target - bat_soc).max(0.0);
             let max_avail_charge = (deficit / 0.95) / r.duration_hours * 1000.0;
-            charge_w = config.max_power_w.min(max_avail_charge);
+            charge_w = config.max_power_w.min(max_avail_charge.max(0.0));
         }
         // 4. Demand window peak shaving
         else if is_demand {
@@ -115,11 +138,15 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
             if net_w > target_peak {
                 let excess = net_w - target_peak;
                 let max_avail_discharge = (bat_soc * 0.95) / r.duration_hours * 1000.0;
-                discharge_w = excess.min(config.max_power_w).min(max_avail_discharge);
+                discharge_w = excess
+                    .min(config.max_power_w)
+                    .min(max_avail_discharge.max(0.0));
             } else if net_w < 0.0 {
                 let max_avail_charge =
                     ((config.battery_capacity_kwh - bat_soc) / 0.95) / r.duration_hours * 1000.0;
-                charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                charge_w = (-net_w)
+                    .min(config.max_power_w)
+                    .min(max_avail_charge.max(0.0));
             }
         }
         // 5. Standard operation
@@ -127,13 +154,17 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
             if net_w < 0.0 {
                 let max_avail_charge =
                     ((config.battery_capacity_kwh - bat_soc) / 0.95) / r.duration_hours * 1000.0;
-                charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                charge_w = (-net_w)
+                    .min(config.max_power_w)
+                    .min(max_avail_charge.max(0.0));
             } else if net_w > 0.0 {
                 let min_pct_limit =
                     config.battery_capacity_kwh * (config.min_charge_pct as f64 / 100.0);
                 let max_avail_discharge =
                     ((bat_soc - min_pct_limit).max(0.0) * 0.95) / r.duration_hours * 1000.0;
-                discharge_w = net_w.min(config.max_power_w).min(max_avail_discharge);
+                discharge_w = net_w
+                    .min(config.max_power_w)
+                    .min(max_avail_discharge.max(0.0));
             }
         }
 
@@ -334,6 +365,6 @@ mod tests {
         ];
 
         let result = run(&records, &config);
-        assert!(result.soc_history.len() > 0);
+        assert!(!result.soc_history.is_empty());
     }
 }

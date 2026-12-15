@@ -23,9 +23,10 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
         );
 
         if net_w > 0.0 {
-            if config.demand_window.map_or(false, |(start, end)| {
-                is_time_in_window(now_time, start, end)
-            }) {
+            if config
+                .demand_window
+                .is_some_and(|(start, end)| is_time_in_window(now_time, start, end))
+            {
                 let peak = no_bat_peaks.entry(month_key).or_insert(0.0);
                 if net_w > *peak {
                     *peak = net_w;

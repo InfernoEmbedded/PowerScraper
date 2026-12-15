@@ -2,6 +2,59 @@
 
 All notable user-facing changes in PowerScraper since the transition from the legacy Python implementation (commit `2c2227e5fbb7957aed1c77ad66eb0986f63ecfbf`) are documented below.
 
+## [1.0.186] - 2026-12-15
+
+### Changed
+* **In-Process Battery Command Bus & Driver Deduplication**:
+  - Added an in-process `watch` command bus in `dispatch_manager` so `PowerManager` → inverter `charge_battery` commands are delivered directly in memory without round-tripping through Mosquitto (local battery regulation now remains unaffected by MQTT broker restarts or outages).
+  - Extracted shared `drivers::modbus_common::spawn_inverter_command_listener` across `solax_g3`, `solax_g4`, `solax_modbus`, and `foxess_modbus`, removing ~300 lines of duplicated MQTT command/discovery boilerplate while preserving external Home Assistant `command/charge_battery` control.
+* **Modularized `power_manager` & Quieted EmonCMS Logs**:
+  - Split `src/power_manager.rs` into `src/power_manager/{mod.rs, simulation.rs, weather.rs, tests.rs}` with full API compatibility.
+  - Suppressed per-request HTTP 200 OK chatter in `EmonCMSForwarder` (logging only non-2xx responses and errors).
+
+---
+
+## [1.0.185] - 2026-12-15
+
+### Changed
+* **Codebase Cleanup & Technical Debt Reduction**:
+  - Replaced generated `src/web_assets.rs` (~6,230 lines) and `scripts/pack_assets.py` with direct compile-time `include_str!("../web/...")` embedding.
+  - Removed dead legacy MQTT-only tasks (`run_power_manager_task`, `run_forwarders_task`) and unused no-op `publish_mqtt_message`.
+  - Resolved all `cargo clippy --all-targets -- -D warnings` lints across the crate and test suites.
+
+### Fixed
+* **Hot-Loop SQLite Config Reload**:
+  - Eliminated per-batch `Config::load_from_db` calls inside `run_power_manager_queue_task` by reading `mqtt_config.is_enabled()` once at startup.
+
+### Security
+* **Removed Hardcoded MQTT Fallback Credentials**:
+  - Removed hardcoded LAN broker/username/password defaults from `src/main.rs` (defaulting to disabled `127.0.0.1` with no credentials).
+
+---
+
+## [1.0.184] - 2026-12-15
+
+### Fixed
+* **Battery Charge Command MQTT Deduplication**:
+  - Deduplicated `{base_topic}/{inverter}/command/charge_battery` publishes in `BatteryGroup::command_inverters` so commands are published immediately on any value change or on a 5s keepalive heartbeat instead of re-publishing identical values on every telemetry batch.
+  - Avoided calling `PowerManager::command_group` redundantly once per inverter per batch when `linked-batteries` is enabled.
+
+---
+
+## [1.0.183] - 2026-12-15
+
+### Changed
+* **Centralized MQTT Telemetry Throttling & Deduplication**:
+  - Removed duplicate direct MQTT telemetry and sensor discovery publishes from inverter and MQTT meter drivers (`solax_g3`, `solax_modbus`, `solax_g4`, `solax_wifi`, `foxess_modbus`, `mqtt_inverter`, `mqtt_meter`) so `MQTTForwarder` is the single publisher for all `sensors/{device}/{metric}` telemetry topics.
+  - Added per-topic change detection with metric-aware deadbands, two-tier minimum publish intervals (default 2s for fast power/SoC/aggregate metrics, 10s for slower registers), and a 60s periodic heartbeat refresh in `MQTTForwarder` (configurable via optional `publish-fast-interval-secs`, `publish-slow-interval-secs`, and `publish-heartbeat-secs` in `[MQTT]`).
+  - Switched `MQTTForwarder` telemetry publishes from `QoS 1` (`AtLeastOnce`) to `QoS 0` (`AtMostOnce`) while keeping `QoS 1` for Home Assistant discovery and command subscriptions.
+
+### Fixed
+* **Home Assistant MQTT Discovery (`total_vah`)**:
+  - Omitted the invalid `device_class: "apparent_energy"` from `VAh` / `kVAh` sensor discovery payloads (preserving `unit_of_measurement` and `state_class: "total_increasing"`), resolving Home Assistant MQTT validation errors on reconnect.
+
+---
+
 ## [1.0.164] - 2026-11-12
 
 ### Added

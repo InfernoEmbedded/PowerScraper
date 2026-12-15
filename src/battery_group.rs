@@ -176,6 +176,9 @@ impl BatteryGroup {
     ) {
         let eff = if efficiency <= 0.0 { 1.0 } else { efficiency };
         for b in &mut self.batteries {
+            if b.capacity_wh <= 0.0 {
+                continue;
+            }
             if let Some(&power_w) = allocations.get(&b.name) {
                 if power_w.abs() < 1e-5 {
                     continue;
@@ -197,6 +200,7 @@ impl BatteryGroup {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn calculate_and_constrain(
         &self,
         target_power_w: f64,
@@ -263,9 +267,7 @@ impl BatteryGroup {
                 // Update assist_needed
                 let mut assist = *assist_needed.get(&name).unwrap_or(&false);
                 let min_limit = period.min_charge.max(inv_cfg.min_charge_pct.unwrap_or(0));
-                if soc <= min_limit && target_power_w > 0.0 {
-                    assist = true;
-                } else if soc <= min_limit && period.prefer_battery {
+                if soc <= min_limit && (target_power_w > 0.0 || period.prefer_battery) {
                     assist = true;
                 } else {
                     let lower_limit = inv_cfg.single_phase_discharge_limit / divider;
@@ -377,6 +379,7 @@ impl BatteryGroup {
         final_commands
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn command_inverters(
         &self,
         target_power_w: f64,
@@ -389,6 +392,7 @@ impl BatteryGroup {
         >,
         assist_needed: &mut std::collections::HashMap<String, bool>,
         commanded_powers: &mut std::collections::HashMap<String, i32>,
+        last_command_published: &mut std::collections::HashMap<String, (i32, std::time::Instant)>,
         mode: crate::power_manager::PowerManagerMode,
         period: &crate::config::BatteryControlPeriod,
         divider: f64,
@@ -406,21 +410,29 @@ impl BatteryGroup {
             prevent_export,
         );
 
+        let now = std::time::Instant::now();
+        let heartbeat = std::time::Duration::from_secs(5);
         for (name, command_power) in commands {
-            let cmd_topic = format!("{}/{}/command/charge_battery", base_topic, name);
-            let _ = mqtt_client
-                .publish(
-                    &cmd_topic,
-                    rumqttc::QoS::AtLeastOnce,
-                    false,
-                    command_power.to_string(),
-                )
-                .await;
+            // Always deliver directly in-process so battery regulation is immune to MQTT outages
+            crate::dispatch_manager::send_inverter_charge_command(&name, command_power);
+
+            let should_send = match last_command_published.get(&name) {
+                None => true,
+                Some(&(prev_power, prev_at)) => {
+                    prev_power != command_power
+                        || now.saturating_duration_since(prev_at) >= heartbeat
+                }
+            };
+            if should_send {
+                last_command_published.insert(name.clone(), (command_power, now));
+                let _ = (mqtt_client, base_topic);
+            }
         }
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 

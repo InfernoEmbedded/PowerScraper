@@ -12,6 +12,8 @@ pub mod database;
 pub mod mqtt_helper;
 pub mod drivers {
     pub mod dtsu666;
+    pub mod foxess_modbus;
+    pub mod modbus_common;
     pub mod mqtt_inverter;
     pub mod mqtt_meter;
     pub mod sdm630;

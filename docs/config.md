@@ -15,6 +15,9 @@ Defines the connection details for the central MQTT broker. All drivers publish 
 - `password` (String, Optional): Authentication password.
 - `home-assistant-discovery` (Boolean, Optional): Automatically publish Home Assistant discovery configuration payloads on startup/observation. Defaults to `true`.
 - `home-assistant-prefix` (String, Optional): Topic prefix used for Home Assistant discovery. Defaults to `"homeassistant"`.
+- `publish-fast-interval-secs` (Integer, Optional): Minimum interval in seconds between MQTT publishes for fast/key power & aggregate metrics when changed beyond deadband. Defaults to `2`.
+- `publish-slow-interval-secs` (Integer, Optional): Minimum interval in seconds between MQTT publishes for slower/non-critical registers when changed beyond deadband. Defaults to `10`.
+- `publish-heartbeat-secs` (Integer, Optional): Maximum interval in seconds before re-publishing an unchanged active topic as a heartbeat refresh. Defaults to `60`.
 
 Example:
 ```toml

@@ -1,9 +1,12 @@
 use crate::config::EmonCMSConfig;
 use crate::dispatch_manager::TelemetryBatch;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
+
+static EMONCMS_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(8)));
 
 pub struct EmonCMSForwarder {
     config: EmonCMSConfig,
@@ -71,24 +74,45 @@ pub async fn forward_to_emoncms(
     if let Ok(json_str) = serde_json::to_string(&payload) {
         query_params.insert("fulljson", json_str);
 
+        let permit = match EMONCMS_SEMAPHORE.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!(
+                    "[EmonCMS Log] node={}: dropping forward task due to concurrent request limit",
+                    device_name
+                );
+                return;
+            }
+        };
+
         let emon_url = url.clone();
         let client = client.clone();
-        let timeout_sec = config.timeout;
+        let timeout = if config.timeout.is_finite() && config.timeout > 0.0 {
+            Duration::try_from_secs_f64(config.timeout).unwrap_or_else(|_| Duration::from_secs(10))
+        } else {
+            Duration::from_secs(10)
+        };
         let cancel_token_emon = cancel_token.clone();
         let device_name_log = device_name.to_string();
         tokio::spawn(async move {
+            let _permit = permit;
             tokio::select! {
                 _ = cancel_token_emon.cancelled() => {}
                 res = client
                     .post(&emon_url)
                     .form(&query_params)
-                    .timeout(Duration::from_secs_f64(timeout_sec))
+                    .timeout(timeout)
                     .send() => {
                         match res {
                             Ok(resp) => {
                                 let status = resp.status();
-                                let body = resp.text().await.unwrap_or_default();
-                                eprintln!("[EmonCMS Log] node={}: status={}, body={}", device_name_log, status, body);
+                                if !status.is_success() {
+                                    let body = resp.text().await.unwrap_or_default();
+                                    eprintln!(
+                                        "[EmonCMS Log] node={}: status={}, body={}",
+                                        device_name_log, status, body
+                                    );
+                                }
                             }
                             Err(e) => {
                                 eprintln!("[EmonCMS Log] node={} error: {}", device_name_log, e);

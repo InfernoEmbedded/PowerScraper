@@ -43,22 +43,24 @@ pub async fn run_mqtt_meter_driver(
         topic_p3.clone(),
     ];
 
-    if let Err(e) = mqtt_client.subscribe(&topic_total, QoS::AtLeastOnce).await {
-        println!(
-            "MQTT Meter [{}] failed to subscribe to total topic: {}",
-            meter_name, e
-        );
+    for (label, topic) in [
+        ("total", &topic_total),
+        ("phase 1", &topic_p1),
+        ("phase 2", &topic_p2),
+        ("phase 3", &topic_p3),
+    ] {
+        if let Err(e) = mqtt_client.subscribe(topic, QoS::AtLeastOnce).await {
+            eprintln!(
+                "MQTT Meter [{}] failed to subscribe to {} topic '{}': {}",
+                meter_name, label, topic, e
+            );
+        }
     }
-    let _ = mqtt_client.subscribe(&topic_p1, QoS::AtLeastOnce).await;
-    let _ = mqtt_client.subscribe(&topic_p2, QoS::AtLeastOnce).await;
-    let _ = mqtt_client.subscribe(&topic_p3, QoS::AtLeastOnce).await;
 
     println!(
         "MQTT Meter [{}] bridged custom topics -> standard base topic '{}'",
         meter_name, base_topic
     );
-
-    let mut discovered_metrics = std::collections::HashSet::new();
 
     loop {
         tokio::select! {
@@ -92,7 +94,7 @@ pub async fn run_mqtt_meter_driver(
                                 };
 
                                 if let Some(metric_name) = target_metric {
-                                    if let Ok(mut num) = payload.parse::<f64>() {
+                                    if let Some(mut num) = payload.parse::<f64>().ok().filter(|v| v.is_finite()) {
                                         if config.invert.unwrap_or(false) {
                                             num = -num;
                                         }
@@ -103,34 +105,10 @@ pub async fn run_mqtt_meter_driver(
                                             timestamp: chrono::Utc::now().timestamp(),
                                             metrics,
                                         };
-                                        let _ = tx_telemetry.try_send(batch);
-
-                                        if !discovered_metrics.contains(metric_name) {
-                                            crate::mqtt_helper::publish_home_assistant_discovery(
-                                                &mqtt_client,
-                                                &mqtt_config,
-                                                &meter_name,
-                                                metric_name,
-                                                false,
-                                            )
-                                            .await;
-                                            discovered_metrics.insert(metric_name.to_string());
-                                        }
-
-                                        let pub_payload = if config.invert.unwrap_or(false) {
-                                            format!("{:.3}", num)
-                                        } else {
-                                            payload
-                                        };
-
-                                        let target_topic = format!("{}/{}/{}", base_topic, meter_name, metric_name);
-                                        if let Err(e) = mqtt_client
-                                            .publish(&target_topic, QoS::AtMostOnce, false, pub_payload)
-                                            .await
-                                        {
-                                            println!(
-                                                "MQTT Meter [{}] failed to publish standard topic {}: {}",
-                                                meter_name, target_topic, e
+                                        if let Err(e) = tx_telemetry.try_send(batch) {
+                                            eprintln!(
+                                                "MQTT Meter [{}] failed to send telemetry batch: {}",
+                                                meter_name, e
                                             );
                                         }
                                     }

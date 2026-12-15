@@ -4,14 +4,30 @@ use chrono::NaiveTime;
 use std::collections::HashMap;
 
 pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
+    if !config.battery_capacity_kwh.is_finite() || config.battery_capacity_kwh <= 0.0 {
+        return SimulationResultModel::default();
+    }
+
     let mut auto_peaks = HashMap::new();
     let mut bat_soc = config.battery_capacity_kwh * 0.5;
-    let initial_export = records.first().map_or(0.0, |r| r.export_price_cents);
+    let initial_export = records
+        .iter()
+        .find(|r| r.export_price_cents.is_finite())
+        .map_or(0.0, |r| r.export_price_cents);
     let mut bat_total_cost = bat_soc * initial_export;
     let mut tracker = SimTracker::new();
     let mut is_low_capacity = false;
 
     for r in records {
+        if !r.duration_hours.is_finite()
+            || r.duration_hours <= 0.0
+            || !r.solar_power_w.is_finite()
+            || !r.load_power_w.is_finite()
+            || !r.import_price_cents.is_finite()
+            || !r.export_price_cents.is_finite()
+        {
+            continue;
+        }
         let net_w = r.load_power_w - r.solar_power_w;
         let month_key = r.dt_local.format("%Y-%m").to_string();
         let date_str = r.dt_local.date_naive().to_string();
@@ -75,34 +91,40 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
                 ((bat_soc - (base_min_pct / 100.0) * config.battery_capacity_kwh).max(0.0) * 0.95)
                     / r.duration_hours
                     * 1000.0;
-            discharge_w = config.max_power_w.min(max_avail_discharge);
+            discharge_w = config.max_power_w.min(max_avail_discharge.max(0.0));
         } else if let Some(fd_w) = force_discharge {
             if fd_w > 0.0 {
                 let max_avail_discharge =
                     ((bat_soc - (min_pct / 100.0) * config.battery_capacity_kwh).max(0.0) * 0.95)
                         / r.duration_hours
                         * 1000.0;
-                discharge_w = fd_w.min(config.max_power_w).min(max_avail_discharge);
+                discharge_w = fd_w
+                    .min(config.max_power_w)
+                    .min(max_avail_discharge.max(0.0));
             } else if fd_w < 0.0 {
                 let max_avail_charge = (((config.battery_capacity_kwh * 0.95) - bat_soc).max(0.0)
                     / 0.95)
                     / r.duration_hours
                     * 1000.0;
-                charge_w = (-fd_w).min(config.max_power_w).min(max_avail_charge);
+                charge_w = (-fd_w)
+                    .min(config.max_power_w)
+                    .min(max_avail_charge.max(0.0));
             }
         } else if grid_charge && is_low_capacity {
             let max_avail_charge = (((config.battery_capacity_kwh * 0.95) - bat_soc).max(0.0)
                 / 0.95)
                 / r.duration_hours
                 * 1000.0;
-            charge_w = config.max_power_w.min(max_avail_charge);
+            charge_w = config.max_power_w.min(max_avail_charge.max(0.0));
         } else if prefer_battery && is_low_capacity {
             if net_w < 0.0 {
                 let max_avail_charge = (((config.battery_capacity_kwh * 0.95) - bat_soc).max(0.0)
                     / 0.95)
                     / r.duration_hours
                     * 1000.0;
-                charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                charge_w = (-net_w)
+                    .min(config.max_power_w)
+                    .min(max_avail_charge.max(0.0));
             }
         } else {
             if net_w > 0.0 {
@@ -116,14 +138,18 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
                             * 0.95)
                             / r.duration_hours
                             * 1000.0;
-                    discharge_w = net_w.min(config.max_power_w).min(max_avail_discharge);
+                    discharge_w = net_w
+                        .min(config.max_power_w)
+                        .min(max_avail_discharge.max(0.0));
                 }
             } else {
                 let max_avail_charge = (((config.battery_capacity_kwh * 0.95) - bat_soc).max(0.0)
                     / 0.95)
                     / r.duration_hours
                     * 1000.0;
-                charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                charge_w = (-net_w)
+                    .min(config.max_power_w)
+                    .min(max_avail_charge.max(0.0));
             }
         }
 
@@ -171,9 +197,10 @@ pub fn run(records: &[SimRecord], config: &SimConfig) -> SimulationResultModel {
         );
 
         if net_grid_w > 0.0 {
-            if config.demand_window.map_or(false, |(start, end)| {
-                is_time_in_window(now_time, start, end)
-            }) {
+            if config
+                .demand_window
+                .is_some_and(|(start, end)| is_time_in_window(now_time, start, end))
+            {
                 let peak = auto_peaks.entry(month_key).or_insert(0.0);
                 if net_grid_w > *peak {
                     *peak = net_grid_w;

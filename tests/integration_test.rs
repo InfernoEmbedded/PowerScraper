@@ -65,6 +65,7 @@ impl MosquittoGuard {
 impl Drop for MosquittoGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.conf_path);
         let _ = std::fs::remove_file(&self.mosquitto_bin);
     }
@@ -833,42 +834,42 @@ async fn test_integration_loop() {
 
     // Exercise static web UI and REST API endpoints to ensure 100% test coverage
     let dashboard_res = client
-        .get(&format!("{}/", web_url))
+        .get(format!("{}/", web_url))
         .send()
         .await
         .expect("Failed to GET /");
     assert_eq!(dashboard_res.status(), reqwest::StatusCode::OK);
 
     let style_res = client
-        .get(&format!("{}/style.css", web_url))
+        .get(format!("{}/style.css", web_url))
         .send()
         .await
         .expect("Failed to GET /style.css");
     assert_eq!(style_res.status(), reqwest::StatusCode::OK);
 
     let js_res = client
-        .get(&format!("{}/app.js", web_url))
+        .get(format!("{}/app.js", web_url))
         .send()
         .await
         .expect("Failed to GET /app.js");
     assert_eq!(js_res.status(), reqwest::StatusCode::OK);
 
     let get_config_res = client
-        .get(&format!("{}/api/config", web_url))
+        .get(format!("{}/api/config", web_url))
         .send()
         .await
         .expect("Failed to GET /api/config");
     assert_eq!(get_config_res.status(), reqwest::StatusCode::OK);
 
     let status_res = client
-        .get(&format!("{}/api/status", web_url))
+        .get(format!("{}/api/status", web_url))
         .send()
         .await
         .expect("Failed to GET /api/status");
     assert_eq!(status_res.status(), reqwest::StatusCode::OK);
 
     let res = client
-        .post(&format!("{}/api/config", web_url))
+        .post(format!("{}/api/config", web_url))
         .json(&new_config)
         .send()
         .await
@@ -949,8 +950,6 @@ async fn test_integration_loop() {
 
 #[tokio::test]
 async fn test_sync_on_kill_exits_cleanly() {
-    use std::os::unix::process::CommandExt;
-
     let temp_dir = std::env::temp_dir().join(format!("powerscraper_test_{}", std::process::id()));
     std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -966,6 +965,7 @@ async fn test_sync_on_kill_exits_cleanly() {
         password: None,
         home_assistant_discovery: Some(false),
         home_assistant_prefix: None,
+        ..Default::default()
     });
 
     PowerScraper::database::save_config_to_db(db_path.to_str().unwrap(), &config).unwrap();

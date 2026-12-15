@@ -123,6 +123,10 @@
                     <div class="card-title">Export Price</div>
                     <div class="stat-val" id="stat-export-price" style="color: var(--primary); text-shadow: 0 0 10px var(--primary-glow);">-- c/kWh</div>
                 </div>
+                <div class="glass-card" id="card-dynamic-export-cutoff" style="display: none;">
+                    <div class="card-title">Dynamic Export Cut-off</div>
+                    <div class="stat-val" id="stat-dynamic-export-cutoff" style="color: var(--warning); text-shadow: 0 0 10px hsla(35, 90%, 55%, 0.25);">-- c/kWh</div>
+                </div>
                 <div class="glass-card">
                     <div class="card-title">Stored Battery Cost</div>
                     <div class="stat-val" id="stat-battery-cost" style="color: var(--primary); text-shadow: 0 0 10px var(--primary-glow);">-- c/kWh</div>
@@ -138,6 +142,43 @@
                 <div class="glass-card" id="card-mqtt-status" style="display: none;">
                     <div class="card-title">MQTT Status</div>
                     <div class="stat-val" id="stat-mqtt-status" style="color: var(--danger); text-shadow: 0 0 10px rgba(239, 68, 68, 0.2);">Disconnected</div>
+                </div>
+            </div>
+
+            <div class="glass-card" id="card-decision-trace">
+                <div class="card-title">
+                    <span>Control Loop Diagnostics</span>
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <span id="trace-mode" style="font-size: 0.85rem; color: var(--text-muted); font-weight: 500;">--</span>
+                        <span id="trace-action" style="font-size: 0.8rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: rgba(56, 189, 248, 0.15); color: var(--primary); border: 1px solid rgba(56, 189, 248, 0.3);">Idle</span>
+                    </div>
+                </div>
+                <div id="trace-reason" style="font-size: 0.92rem; color: var(--text-muted); margin-bottom: 14px;">Waiting for control cycle...</div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px;">
+                    <div>
+                        <div class="inverter-field-title">Target / Commanded</div>
+                        <div class="inverter-field-val"><span id="trace-target-w">--</span> / <span id="trace-commanded-w">--</span></div>
+                    </div>
+                    <div>
+                        <div class="inverter-field-title">PID Output</div>
+                        <div class="inverter-field-val" id="trace-pid-w">--</div>
+                    </div>
+                    <div>
+                        <div class="inverter-field-title">Effective Min SoC</div>
+                        <div class="inverter-field-val" id="trace-min-soc">--</div>
+                    </div>
+                    <div>
+                        <div class="inverter-field-title">Forecast Remaining</div>
+                        <div class="inverter-field-val" id="trace-forecast-kwh">--</div>
+                    </div>
+                    <div>
+                        <div class="inverter-field-title">Cycle Wear Rate</div>
+                        <div class="inverter-field-val" id="trace-cycle-cost">--</div>
+                    </div>
+                    <div>
+                        <div class="inverter-field-title">Session Throughput / Wear</div>
+                        <div class="inverter-field-val" id="trace-wear-summary">--</div>
+                    </div>
                 </div>
             </div>
 
@@ -262,6 +303,20 @@
                     <div class="checkbox-group">
                         <input type="checkbox" id="battery-linked">
                         <label for="battery-linked">Enable Linked Batteries (balances charge rates proportionately)<span class="tooltip-icon" data-tooltip="When enabled, coordinates multiple inverters to share discharge and charge targets proportionately based on their active capacity.">?</span></label>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="battery-cycle-cost">Battery Cycle Wear Cost (c/kWh)<span class="tooltip-icon" data-tooltip="Amortized battery degradation cost in cents/kWh added to effective discharge/arbitrage thresholds to avoid unprofitable cycling.">?</span></label>
+                            <input type="number" step="0.1" min="0" id="battery-cycle-cost" placeholder="e.g. 4.0 (empty to disable)">
+                        </div>
+                        <div class="form-group">
+                            <label for="battery-forecast-safety">Solar Forecast Safety Factor<span class="tooltip-icon" data-tooltip="Multiplier applied to remaining solar forecast energy (e.g. 0.8 = 80% confidence) when calculating forecast-aware grid charge targets.">?</span></label>
+                            <input type="number" step="0.05" min="0" max="1.5" id="battery-forecast-safety" placeholder="e.g. 0.8">
+                        </div>
+                    </div>
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="battery-forecast-soc">
+                        <label for="battery-forecast-soc">Forecast-Aware Grid Charge (reduces grid-charge target when solar forecast covers load)<span class="tooltip-icon" data-tooltip="Dynamically lowers the grid-charging SoC target when expected remaining solar generation will cover upcoming household load.">?</span></label>
                     </div>
 
                     <div style="margin-top: 30px;">
@@ -462,10 +517,6 @@
                         <label for="amber-api-key">Amber API Key / Token<span class="tooltip-icon" data-tooltip="Personal API token generated from your Amber Electric account dashboard.">?</span></label>
                         <input type="password" id="amber-api-key" placeholder="e.g. psk_...">
                     </div>
-                    <div class="form-group">
-                        <label for="amber-site-id">Site ID<span class="tooltip-icon" data-tooltip="Unique NMI site identifier returned by Amber API for your account.">?</span></label>
-                        <input type="text" id="amber-site-id" placeholder="e.g. 01H...">
-                    </div>
                 </div>
                 <div class="form-row">
                     <div class="form-group">
@@ -500,9 +551,29 @@
                         <label for="amber-high-price-discharge">Enable High-Price Forced Discharging (force feed-in when export rate is premium)<span class="tooltip-icon" data-tooltip="Forces maximum battery discharge to grid when export spot price exceeds threshold.">?</span></label>
                     </div>
                     <div id="amber-high-price-group" style="margin-top: 10px; margin-left: 25px;">
-                        <div class="form-group" style="max-width: 300px;">
-                            <label for="amber-high-price-threshold">High-Price Threshold (cents/kWh)<span class="tooltip-icon" data-tooltip="Export spot price threshold in c/kWh above which forced grid discharging triggers.">?</span></label>
-                            <input type="number" step="0.01" id="amber-high-price-threshold" placeholder="e.g. 60.0">
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="amber-high-price-threshold">High-Price Threshold (cents/kWh)<span class="tooltip-icon" data-tooltip="Fallback export spot price threshold in c/kWh when dynamic forecast threshold is disabled or unavailable.">?</span></label>
+                                <input type="number" step="0.01" id="amber-high-price-threshold" placeholder="e.g. 60.0">
+                            </div>
+                        </div>
+                        <div class="checkbox-group" style="margin-top: 10px;">
+                            <input type="checkbox" id="amber-high-price-dynamic" onchange="toggleFormSection('amber-dynamic-group', this.checked)">
+                            <label for="amber-high-price-dynamic">Use Dynamic Forecast Threshold (automatically target peak prices until Reserve SoC before next solar)<span class="tooltip-icon" data-tooltip="Dynamically computes the export threshold from Amber's forward forecast so excess battery above Reserve SoC is dumped at the highest-paying intervals before solar generation resumes.">?</span></label>
+                        </div>
+                        <div id="amber-dynamic-group" class="form-row" style="margin-top: 10px; margin-left: 25px;">
+                            <div class="form-group">
+                                <label for="amber-high-price-reserve-soc">Reserve SoC (%)<span class="tooltip-icon" data-tooltip="Minimum battery state-of-charge percentage to retain during dynamic high-price dumping (default 50%).">?</span></label>
+                                <input type="number" min="0" max="100" step="1" id="amber-high-price-reserve-soc" placeholder="50">
+                            </div>
+                            <div class="form-group">
+                                <label for="amber-high-price-floor">Minimum Floor Price (cents/kWh)<span class="tooltip-icon" data-tooltip="Minimum export price in c/kWh below which dynamic dumping will never trigger (default 15.0).">?</span></label>
+                                <input type="number" step="0.01" id="amber-high-price-floor" placeholder="15.0">
+                            </div>
+                            <div class="form-group">
+                                <label for="amber-solar-generation-start">Solar Start Override (Optional)<span class="tooltip-icon" data-tooltip="Optional HH:MM:SS override for when solar generation resumes (defaults to solar forecast or 06:00).">?</span></label>
+                                <input type="time" step="1" id="amber-solar-generation-start">
+                            </div>
                         </div>
                     </div>
                 </div>

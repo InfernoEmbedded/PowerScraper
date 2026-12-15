@@ -13,6 +13,19 @@ pub async fn handle_infer_orientation(
     db_path: String,
     Json(payload): Json<InferRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if !payload.latitude.is_finite() || !(-90.0..=90.0).contains(&payload.latitude) {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "Latitude must be a finite number between -90 and 90.".to_string(),
+        ));
+    }
+    if !payload.longitude.is_finite() || !(-180.0..=180.0).contains(&payload.longitude) {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "Longitude must be a finite number between -180 and 180.".to_string(),
+        ));
+    }
+
     let topic = format!("{}/{} Power", payload.inverter, payload.string);
 
     let one_year_ago = chrono::Utc::now().timestamp() - (365 * 24 * 3600);
@@ -26,6 +39,9 @@ pub async fn handle_infer_orientation(
 
     let mut daily_data: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
     for (ts, val) in records {
+        if !val.is_finite() {
+            continue;
+        }
         let day = ts / 86400;
         daily_data.entry(day).or_default().push((ts, val));
     }
@@ -122,31 +138,7 @@ pub async fn handle_infer_orientation(
         for a_deg in (0..360).step_by(5) {
             let t = t_deg as f64;
             let a = a_deg as f64;
-
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut sum_x2 = 0.0;
-            let mut sum_y2 = 0.0;
-            let mut sum_xy = 0.0;
-            let n = precomputed_solar.len() as f64;
-
-            for &(actual_w, el, az) in &precomputed_solar {
-                let dni = 900.0 * el.sin().max(0.0);
-                let dhi = 120.0 * el.sin().max(0.0);
-                let modeled_poa =
-                    crate::power_manager::calculate_poa_irradiance(dni, dhi, el, az, t, a);
-                sum_x += actual_w;
-                sum_y += modeled_poa;
-                sum_x2 += actual_w * actual_w;
-                sum_y2 += modeled_poa * modeled_poa;
-                sum_xy += actual_w * modeled_poa;
-            }
-
-            let num = n * sum_xy - sum_x * sum_y;
-            let term1 = (n * sum_x2 - sum_x * sum_x).max(0.0);
-            let term2 = (n * sum_y2 - sum_y * sum_y).max(0.0);
-            let den = (term1 * term2).sqrt();
-            let r = if den > 1e-9 { num / den } else { -1.0 };
+            let r = pearson_correlation(&precomputed_solar, t, a);
 
             if r > best_r {
                 best_r = r;
@@ -168,31 +160,7 @@ pub async fn handle_infer_orientation(
 
         for a_diff in -10..=10 {
             let a = (coarse_azimuth + (a_diff as f64 * 0.5) + 360.0) % 360.0;
-
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut sum_x2 = 0.0;
-            let mut sum_y2 = 0.0;
-            let mut sum_xy = 0.0;
-            let n = precomputed_solar.len() as f64;
-
-            for &(actual_w, el, az) in &precomputed_solar {
-                let dni = 900.0 * el.sin().max(0.0);
-                let dhi = 120.0 * el.sin().max(0.0);
-                let modeled_poa =
-                    crate::power_manager::calculate_poa_irradiance(dni, dhi, el, az, t, a);
-                sum_x += actual_w;
-                sum_y += modeled_poa;
-                sum_x2 += actual_w * actual_w;
-                sum_y2 += modeled_poa * modeled_poa;
-                sum_xy += actual_w * modeled_poa;
-            }
-
-            let num = n * sum_xy - sum_x * sum_y;
-            let term1 = (n * sum_x2 - sum_x * sum_x).max(0.0);
-            let term2 = (n * sum_y2 - sum_y * sum_y).max(0.0);
-            let den = (term1 * term2).sqrt();
-            let r = if den > 1e-9 { num / den } else { -1.0 };
+            let r = pearson_correlation(&precomputed_solar, t, a);
 
             if r > fine_best_r {
                 fine_best_r = r;
@@ -207,6 +175,50 @@ pub async fn handle_infer_orientation(
         "azimuth": (best_azimuth * 10.0).round() / 10.0,
         "correlation": fine_best_r
     })))
+}
+
+fn pearson_correlation(precomputed_solar: &[(f64, f64, f64)], tilt: f64, azimuth: f64) -> f64 {
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    let mut sum_x2 = 0.0;
+    let mut sum_y2 = 0.0;
+    let mut sum_xy = 0.0;
+    let mut count = 0usize;
+
+    for &(actual_w, el, az) in precomputed_solar {
+        if !actual_w.is_finite() || !el.is_finite() || !az.is_finite() {
+            continue;
+        }
+        let dni = 900.0 * el.sin().max(0.0);
+        let dhi = 120.0 * el.sin().max(0.0);
+        let modeled_poa =
+            crate::power_manager::calculate_poa_irradiance(dni, dhi, el, az, tilt, azimuth);
+        if !modeled_poa.is_finite() {
+            continue;
+        }
+        sum_x += actual_w;
+        sum_y += modeled_poa;
+        sum_x2 += actual_w * actual_w;
+        sum_y2 += modeled_poa * modeled_poa;
+        sum_xy += actual_w * modeled_poa;
+        count += 1;
+    }
+
+    if count == 0 {
+        return -1.0;
+    }
+    let n = count as f64;
+    let num = n * sum_xy - sum_x * sum_y;
+    let term1 = (n * sum_x2 - sum_x * sum_x).max(0.0);
+    let term2 = (n * sum_y2 - sum_y * sum_y).max(0.0);
+    let den = (term1 * term2).sqrt();
+    if den > 1e-9 {
+        let r = num / den;
+        if r.is_finite() {
+            return r;
+        }
+    }
+    -1.0
 }
 
 #[cfg(test)]
@@ -323,5 +335,28 @@ mod tests {
         assert!(err_msg.contains("Insufficient") || err_msg.contains("No historical"));
 
         let _ = std::fs::remove_file(temp_db);
+    }
+
+    #[tokio::test]
+    async fn test_infer_orientation_rejects_invalid_coords() {
+        let req = InferRequest {
+            inverter: "solax1".to_string(),
+            string: "PV1".to_string(),
+            latitude: f64::NAN,
+            longitude: 151.2093,
+        };
+        let res = handle_infer_orientation("unused.db".to_string(), Json(req)).await;
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+
+        let req_inf = InferRequest {
+            inverter: "solax1".to_string(),
+            string: "PV1".to_string(),
+            latitude: -33.8688,
+            longitude: f64::INFINITY,
+        };
+        let res_inf = handle_infer_orientation("unused.db".to_string(), Json(req_inf)).await;
+        assert!(res_inf.is_err());
+        assert_eq!(res_inf.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
     }
 }

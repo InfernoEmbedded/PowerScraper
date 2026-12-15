@@ -1,6 +1,16 @@
 let currentConfig = {};
 let lastStatusData = null;
 
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 // Tab Switching
 function switchTab(tabId, el, updateUrl = true) {
     if (!tabId) return;
@@ -257,12 +267,12 @@ async function fetchStatus() {
                     <div class="inverter-item">
                         <div>
                             <div class="inverter-field-title">Inverter ID</div>
-                            <div class="inverter-field-val">${k}</div>
-                            <div class="stat-updated inverter-age" data-timestamp="${inv.last_updated || ''}"></div>
+                            <div class="inverter-field-val">${escapeHtml(k)}</div>
+                            <div class="stat-updated inverter-age" data-timestamp="${escapeHtml(inv.last_updated || '')}"></div>
                         </div>
                         <div>
                             <div class="inverter-field-title">Battery Capacity (SOC)</div>
-                            <div class="inverter-field-val">${inv.battery_capacity} %</div>
+                            <div class="inverter-field-val">${escapeHtml(inv.battery_capacity)} %</div>
                         </div>
                         <div>
                             <div class="inverter-field-title">Requested Charge/Discharge</div>
@@ -274,7 +284,7 @@ async function fetchStatus() {
                         </div>
                         <div>
                             <div class="inverter-field-title">PV Output Power</div>
-                            <div class="inverter-field-val">${inv.pv_power} W</div>
+                            <div class="inverter-field-val">${escapeHtml(inv.pv_power)} W</div>
                         </div>
                     </div>
                 `;
@@ -387,7 +397,7 @@ async function fetchStatus() {
         const exportPriceEl = document.getElementById('stat-export-price');
         if (exportPriceEl) {
             if (status.export_price !== undefined && status.export_price !== null) {
-                const dispPrice = status.export_price * -1;
+                const dispPrice = status.export_price;
                 exportPriceEl.innerText = `${dispPrice.toFixed(1)} c/kWh`;
                 if (status.price_thresholds) {
                     const t = status.price_thresholds;
@@ -409,6 +419,30 @@ async function fetchStatus() {
                 exportPriceEl.innerText = `-- c/kWh`;
                 exportPriceEl.style.color = 'var(--primary)';
                 exportPriceEl.style.textShadow = '0 0 10px var(--primary-glow)';
+            }
+        }
+
+        const cutoffCard = document.getElementById('card-dynamic-export-cutoff');
+        const cutoffEl = document.getElementById('stat-dynamic-export-cutoff');
+        if (cutoffCard && cutoffEl) {
+            const isDynamic = currentConfig?.['Solax-BatteryControl']?.tariff?.['high-price-dynamic'] === true;
+            if (status.dynamic_export_threshold !== undefined && status.dynamic_export_threshold !== null) {
+                cutoffCard.style.display = '';
+                cutoffEl.innerText = `${status.dynamic_export_threshold.toFixed(1)} c/kWh`;
+                if (status.export_price !== null && status.export_price !== undefined && status.export_price >= status.dynamic_export_threshold) {
+                    cutoffEl.style.color = 'var(--accent)';
+                    cutoffEl.style.textShadow = '0 0 10px var(--accent-glow)';
+                } else {
+                    cutoffEl.style.color = 'var(--warning)';
+                    cutoffEl.style.textShadow = '0 0 10px hsla(35, 90%, 55%, 0.25)';
+                }
+            } else if (isDynamic) {
+                cutoffCard.style.display = '';
+                cutoffEl.innerText = 'At Reserve';
+                cutoffEl.style.color = 'var(--text-muted)';
+                cutoffEl.style.textShadow = 'none';
+            } else {
+                cutoffCard.style.display = 'none';
             }
         }
 
@@ -436,6 +470,75 @@ async function fetchStatus() {
                 batterySocEl.innerText = `${status.battery_soc.toFixed(0)} %`;
             } else {
                 batterySocEl.innerText = `0 %`;
+            }
+        }
+
+        const traceCard = document.getElementById('card-decision-trace');
+        if (traceCard) {
+            const trace = status.decision_trace;
+            const actionEl = document.getElementById('trace-action');
+            const modeEl = document.getElementById('trace-mode');
+            const reasonEl = document.getElementById('trace-reason');
+            const targetWEl = document.getElementById('trace-target-w');
+            const commandedWEl = document.getElementById('trace-commanded-w');
+            const pidWEl = document.getElementById('trace-pid-w');
+            const minSocEl = document.getElementById('trace-min-soc');
+            const forecastKwhEl = document.getElementById('trace-forecast-kwh');
+            const cycleCostEl = document.getElementById('trace-cycle-cost');
+            const wearSummaryEl = document.getElementById('trace-wear-summary');
+
+            if (trace) {
+                const actionStr = trace.action || 'Idle';
+                if (actionEl) {
+                    actionEl.textContent = actionStr;
+                    const lowerAction = actionStr.toLowerCase();
+                    if (lowerAction.includes('charge')) {
+                        actionEl.style.background = 'rgba(16, 185, 129, 0.15)';
+                        actionEl.style.color = 'var(--accent)';
+                        actionEl.style.borderColor = 'rgba(16, 185, 129, 0.35)';
+                    } else if (lowerAction.includes('discharge') || lowerAction.includes('export') || lowerAction.includes('feedin')) {
+                        actionEl.style.background = 'rgba(245, 158, 11, 0.15)';
+                        actionEl.style.color = 'var(--warning)';
+                        actionEl.style.borderColor = 'rgba(245, 158, 11, 0.35)';
+                    } else {
+                        actionEl.style.background = 'rgba(56, 189, 248, 0.15)';
+                        actionEl.style.color = 'var(--primary)';
+                        actionEl.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+                    }
+                }
+                if (modeEl) modeEl.textContent = trace.mode || '--';
+                if (reasonEl) reasonEl.textContent = trace.reason || '--';
+                if (targetWEl) targetWEl.textContent = `${Number(trace.target_power_w || 0).toFixed(0)} W`;
+                if (commandedWEl) commandedWEl.textContent = `${Number(trace.commanded_power_w || 0).toFixed(0)} W`;
+                if (pidWEl) pidWEl.textContent = `${Number(trace.pid_output_w || 0).toFixed(0)} W`;
+                if (minSocEl) {
+                    let socText = `${Number(trace.effective_min_soc_pct || 0).toFixed(1)}%`;
+                    if (trace.forecast_adjusted_target_soc !== null && trace.forecast_adjusted_target_soc !== undefined) {
+                        socText += ` (Target ${Number(trace.forecast_adjusted_target_soc).toFixed(0)}%)`;
+                    }
+                    minSocEl.textContent = socText;
+                }
+                if (forecastKwhEl) forecastKwhEl.textContent = `${Number(trace.solar_forecast_remaining_kwh || 0).toFixed(2)} kWh`;
+                if (cycleCostEl) cycleCostEl.textContent = `${Number(trace.cycle_cost_cents || 0).toFixed(1)} c/kWh`;
+                if (wearSummaryEl) {
+                    wearSummaryEl.textContent = `${Number(trace.battery_throughput_kwh || 0).toFixed(2)} kWh / ${Number(trace.estimated_wear_cost_cents || 0).toFixed(1)} c`;
+                }
+            } else {
+                if (actionEl) {
+                    actionEl.textContent = 'Idle';
+                    actionEl.style.background = 'rgba(56, 189, 248, 0.15)';
+                    actionEl.style.color = 'var(--primary)';
+                    actionEl.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+                }
+                if (modeEl) modeEl.textContent = '--';
+                if (reasonEl) reasonEl.textContent = 'Waiting for control cycle...';
+                if (targetWEl) targetWEl.textContent = '--';
+                if (commandedWEl) commandedWEl.textContent = '--';
+                if (pidWEl) pidWEl.textContent = '--';
+                if (minSocEl) minSocEl.textContent = '--';
+                if (forecastKwhEl) forecastKwhEl.textContent = '--';
+                if (cycleCostEl) cycleCostEl.textContent = '--';
+                if (wearSummaryEl) wearSummaryEl.textContent = '--';
             }
         }
 
@@ -566,15 +669,15 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Inverter IP / Hostname<span class="tooltip-icon" data-tooltip="Network IP address or hostname of the SolaX Wi-Fi pocket dongle (e.g. 192.168.1.10).">?</span></label>
-                    <input type="text" class="driver-wifi-host" value="${host}" placeholder="e.g. 192.168.1.10">
+                    <input type="text" class="driver-wifi-host" value="${escapeHtml(host)}" placeholder="e.g. 192.168.1.10">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Interval in seconds between HTTP telemetry polling queries.">?</span></label>
-                    <input type="number" class="driver-wifi-poll" value="${poll}">
+                    <input type="number" class="driver-wifi-poll" value="${escapeHtml(poll)}">
                 </div>
                 <div class="form-group">
                     <label>Timeout (s)<span class="tooltip-icon" data-tooltip="Network HTTP connection and response timeout limit in seconds.">?</span></label>
-                    <input type="number" step="0.1" class="driver-wifi-timeout" value="${timeout}">
+                    <input type="number" step="0.1" class="driver-wifi-timeout" value="${escapeHtml(timeout)}">
                 </div>
             </div>
         `;
@@ -593,29 +696,29 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Inverter Name (Identifier)<span class="tooltip-icon" data-tooltip="Unique name identifier assigned to this inverter instance.">?</span></label>
-                    <input type="text" class="driver-modbus-name" value="${name}" placeholder="e.g. solax-modbus">
+                    <input type="text" class="driver-modbus-name" value="${escapeHtml(name)}" placeholder="e.g. solax-modbus">
                 </div>
                 <div class="form-group">
                     <label>Inverter Host / IP (with optional port)<span class="tooltip-icon" data-tooltip="IP address and Modbus TCP port of the inverter gateway (e.g. 192.168.1.11:502).">?</span></label>
-                    <input type="text" class="driver-modbus-host" value="${host}" placeholder="e.g. 192.168.1.11:502">
+                    <input type="text" class="driver-modbus-host" value="${escapeHtml(host)}" placeholder="e.g. 192.168.1.11:502">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Modbus polling interval in seconds between register queries.">?</span></label>
-                    <input type="number" class="driver-modbus-poll" value="${poll}">
+                    <input type="number" class="driver-modbus-poll" value="${escapeHtml(poll)}">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Timeout (s)<span class="tooltip-icon" data-tooltip="Modbus TCP socket request timeout limit in seconds.">?</span></label>
-                    <input type="number" step="0.1" class="driver-modbus-timeout" value="${timeout}">
+                    <input type="number" step="0.1" class="driver-modbus-timeout" value="${escapeHtml(timeout)}">
                 </div>
                 <div class="form-group">
                     <label>Installer Password<span class="tooltip-icon" data-tooltip="Numeric PIN/password required to unlock remote inverter control writes.">?</span></label>
-                    <input type="number" class="driver-modbus-password" value="${pwd}" placeholder="Optional">
+                    <input type="number" class="driver-modbus-password" value="${escapeHtml(pwd)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>Power Budget Avg Samples<span class="tooltip-icon" data-tooltip="Rolling sample count used for power budget smoothing filter.">?</span></label>
-                    <input type="number" class="driver-modbus-avg" value="${avg}">
+                    <input type="number" class="driver-modbus-avg" value="${escapeHtml(avg)}">
                 </div>
             </div>
         `;
@@ -636,29 +739,29 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Inverter Name (Identifier)<span class="tooltip-icon" data-tooltip="Unique name identifier assigned to this Gen 3 / Gen 4 inverter.">?</span></label>
-                    <input type="text" class="driver-g3g4-name" value="${name}" placeholder="e.g. ${defaultPrefix}">
+                    <input type="text" class="driver-g3g4-name" value="${escapeHtml(name)}" placeholder="e.g. ${defaultPrefix}">
                 </div>
                 <div class="form-group">
                     <label>Inverter Host / IP (with optional port)<span class="tooltip-icon" data-tooltip="IP address and Modbus TCP port (e.g. 192.168.1.11:502).">?</span></label>
-                    <input type="text" class="driver-g3g4-host" value="${host}" placeholder="e.g. 192.168.1.11:502">
+                    <input type="text" class="driver-g3g4-host" value="${escapeHtml(host)}" placeholder="e.g. 192.168.1.11:502">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Polling interval in seconds between telemetry register reads.">?</span></label>
-                    <input type="number" class="driver-g3g4-poll" value="${poll}">
+                    <input type="number" class="driver-g3g4-poll" value="${escapeHtml(poll)}">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Timeout (s)<span class="tooltip-icon" data-tooltip="Modbus socket connection and read timeout limit in seconds.">?</span></label>
-                    <input type="number" step="0.1" class="driver-g3g4-timeout" value="${timeout}">
+                    <input type="number" step="0.1" class="driver-g3g4-timeout" value="${escapeHtml(timeout)}">
                 </div>
                 <div class="form-group">
                     <label>Installer Password<span class="tooltip-icon" data-tooltip="Numeric PIN required to unlock advanced mode write commands.">?</span></label>
-                    <input type="number" class="driver-g3g4-password" value="${pwd}" placeholder="Optional">
+                    <input type="number" class="driver-g3g4-password" value="${escapeHtml(pwd)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>Power Budget Avg Samples<span class="tooltip-icon" data-tooltip="Rolling sample count for power budget smoothing filter.">?</span></label>
-                    <input type="number" class="driver-g3g4-avg" value="${avg}">
+                    <input type="number" class="driver-g3g4-avg" value="${escapeHtml(avg)}">
                 </div>
             </div>
         `;
@@ -678,25 +781,25 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Serial Port Path<span class="tooltip-icon" data-tooltip="Linux serial device path connected to RS485 adapter (e.g. /dev/ttyUSB0).">?</span></label>
-                    <input type="text" class="driver-sdm-port" value="${port}" placeholder="e.g. /dev/ttyUSB0">
+                    <input type="text" class="driver-sdm-port" value="${escapeHtml(port)}" placeholder="e.g. /dev/ttyUSB0">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Polling interval in seconds between critical SDM630 register queries (grid active power, volts, currents).">?</span></label>
-                    <input type="number" class="driver-sdm-poll" value="${poll}">
+                    <input type="number" class="driver-sdm-poll" value="${escapeHtml(poll)}">
                 </div>
                 <div class="form-group">
                     <label>Extended Poll Period (s)<span class="tooltip-icon" data-tooltip="Interval in seconds for polling non-critical extended registers (THD harmonics, Line-to-Line volts, per-phase energy).">?</span></label>
-                    <input type="number" class="driver-sdm-ext-poll" value="${extPoll}">
+                    <input type="number" class="driver-sdm-ext-poll" value="${escapeHtml(extPoll)}">
                 </div>
                 <div class="form-group">
                     <label>Timeout (s)<span class="tooltip-icon" data-tooltip="RS485 serial read timeout in seconds per request.">?</span></label>
-                    <input type="number" step="0.1" class="driver-sdm-timeout" value="${timeout}">
+                    <input type="number" step="0.1" class="driver-sdm-timeout" value="${escapeHtml(timeout)}">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Baud Rate<span class="tooltip-icon" data-tooltip="Serial port speed rate (e.g. 9600, 19200, 38400).">?</span></label>
-                    <input type="number" class="driver-sdm-baud" value="${baud}">
+                    <input type="number" class="driver-sdm-baud" value="${escapeHtml(baud)}">
                 </div>
                 <div class="form-group">
                     <label>Parity<span class="tooltip-icon" data-tooltip="Serial line parity bit framing (None, Even, or Odd).">?</span></label>
@@ -708,11 +811,11 @@ function renderDriverCard(type, data = {}) {
                 </div>
                 <div class="form-group">
                     <label>Stop Bits<span class="tooltip-icon" data-tooltip="Serial line stop bit count (1 or 2).">?</span></label>
-                    <input type="number" class="driver-sdm-stop" value="${stop}">
+                    <input type="number" class="driver-sdm-stop" value="${escapeHtml(stop)}">
                 </div>
                 <div class="form-group">
                     <label>Watchdog Timeout (s)<span class="tooltip-icon" data-tooltip="Serial silence timeout in seconds before restarting connection.">?</span></label>
-                    <input type="number" class="driver-sdm-watchdog" value="${data.watchdog_timeout || ''}" placeholder="Default 180">
+                    <input type="number" class="driver-sdm-watchdog" value="${escapeHtml(data.watchdog_timeout || '')}" placeholder="Default 180">
                 </div>
             </div>
         `;
@@ -731,21 +834,21 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Serial Port Path<span class="tooltip-icon" data-tooltip="Linux serial device path connected to DTSU666 meter (e.g. /dev/ttyUSB0).">?</span></label>
-                    <input type="text" class="driver-dtsu-port" value="${port}" placeholder="e.g. /dev/ttyUSB0">
+                    <input type="text" class="driver-dtsu-port" value="${escapeHtml(port)}" placeholder="e.g. /dev/ttyUSB0">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Polling interval in seconds between DTSU666 telemetry reads.">?</span></label>
-                    <input type="number" class="driver-dtsu-poll" value="${poll}">
+                    <input type="number" class="driver-dtsu-poll" value="${escapeHtml(poll)}">
                 </div>
                 <div class="form-group">
                     <label>Timeout (s)<span class="tooltip-icon" data-tooltip="Serial request timeout limit in seconds.">?</span></label>
-                    <input type="number" step="0.1" class="driver-dtsu-timeout" value="${timeout}">
+                    <input type="number" step="0.1" class="driver-dtsu-timeout" value="${escapeHtml(timeout)}">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Baud Rate<span class="tooltip-icon" data-tooltip="Serial communication speed (typically 9600 for DTSU666).">?</span></label>
-                    <input type="number" class="driver-dtsu-baud" value="${baud}">
+                    <input type="number" class="driver-dtsu-baud" value="${escapeHtml(baud)}">
                 </div>
                 <div class="form-group">
                     <label>Parity<span class="tooltip-icon" data-tooltip="Serial framing parity bit (None, Even, or Odd).">?</span></label>
@@ -757,11 +860,11 @@ function renderDriverCard(type, data = {}) {
                 </div>
                 <div class="form-group">
                     <label>Stop Bits<span class="tooltip-icon" data-tooltip="Serial stop bit count (1 or 2).">?</span></label>
-                    <input type="number" class="driver-dtsu-stop" value="${stop}">
+                    <input type="number" class="driver-dtsu-stop" value="${escapeHtml(stop)}">
                 </div>
                 <div class="form-group">
                     <label>Watchdog Timeout (s)<span class="tooltip-icon" data-tooltip="Inactivity silence timeout before triggering connection reset.">?</span></label>
-                    <input type="number" class="driver-dtsu-watchdog" value="${data.watchdog_timeout || ''}" placeholder="Default 180">
+                    <input type="number" class="driver-dtsu-watchdog" value="${escapeHtml(data.watchdog_timeout || '')}" placeholder="Default 180">
                 </div>
             </div>
         `;
@@ -784,51 +887,51 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Meter Name (Identifier)<span class="tooltip-icon" data-tooltip="Unique meter name matched by battery control as grid power source.">?</span></label>
-                    <input type="text" class="driver-mqtt-meter-name" value="${name}" placeholder="e.g. MainsMeter">
+                    <input type="text" class="driver-mqtt-meter-name" value="${escapeHtml(name)}" placeholder="e.g. MainsMeter">
                 </div>
                 <div class="form-group">
                     <label>Poll Period (s)<span class="tooltip-icon" data-tooltip="Update evaluation frequency interval in seconds.">?</span></label>
-                    <input type="number" class="driver-mqtt-meter-poll" value="${poll}">
+                    <input type="number" class="driver-mqtt-meter-poll" value="${escapeHtml(poll)}">
                 </div>
                 <div class="form-group">
                     <label>Watchdog Timeout (s)<span class="tooltip-icon" data-tooltip="Topic update silence timeout before flagging meter failure.">?</span></label>
-                    <input type="number" class="driver-mqtt-meter-watchdog" value="${data.watchdog_timeout || ''}" placeholder="Default 180">
+                    <input type="number" class="driver-mqtt-meter-watchdog" value="${escapeHtml(data.watchdog_timeout || '')}" placeholder="Default 180">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Broker Host / IP<span class="tooltip-icon" data-tooltip="MQTT broker IP address or hostname.">?</span></label>
-                    <input type="text" class="driver-mqtt-meter-broker" value="${broker}" placeholder="e.g. 192.168.1.5">
+                    <input type="text" class="driver-mqtt-meter-broker" value="${escapeHtml(broker)}" placeholder="e.g. 192.168.1.5">
                 </div>
                 <div class="form-group">
                     <label>Broker Port<span class="tooltip-icon" data-tooltip="MQTT broker connection TCP port.">?</span></label>
-                    <input type="number" class="driver-mqtt-meter-port" value="${port}">
+                    <input type="number" class="driver-mqtt-meter-port" value="${escapeHtml(port)}">
                 </div>
                 <div class="form-group">
                     <label>Username<span class="tooltip-icon" data-tooltip="Broker authentication username.">?</span></label>
-                    <input type="text" class="driver-mqtt-meter-user" value="${user}" placeholder="Optional">
+                    <input type="text" class="driver-mqtt-meter-user" value="${escapeHtml(user)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>Password<span class="tooltip-icon" data-tooltip="Broker authentication password.">?</span></label>
-                    <input type="password" class="driver-mqtt-meter-pass" value="${pass}" placeholder="Optional">
+                    <input type="password" class="driver-mqtt-meter-pass" value="${escapeHtml(pass)}" placeholder="Optional">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>MQTT Topic: Total Power (W)</label>
-                    <input type="text" class="driver-mqtt-meter-topic-total" value="${topicTotal}" placeholder="e.g. sensors/total_power">
+                    <input type="text" class="driver-mqtt-meter-topic-total" value="${escapeHtml(topicTotal)}" placeholder="e.g. sensors/total_power">
                 </div>
                 <div class="form-group">
                     <label>MQTT Topic: Phase 1 Power (W)</label>
-                    <input type="text" class="driver-mqtt-meter-topic-p1" value="${topicP1}" placeholder="Optional">
+                    <input type="text" class="driver-mqtt-meter-topic-p1" value="${escapeHtml(topicP1)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>MQTT Topic: Phase 2 Power (W)</label>
-                    <input type="text" class="driver-mqtt-meter-topic-p2" value="${topicP2}" placeholder="Optional">
+                    <input type="text" class="driver-mqtt-meter-topic-p2" value="${escapeHtml(topicP2)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>MQTT Topic: Phase 3 Power (W)</label>
-                    <input type="text" class="driver-mqtt-meter-topic-p3" value="${topicP3}" placeholder="Optional">
+                    <input type="text" class="driver-mqtt-meter-topic-p3" value="${escapeHtml(topicP3)}" placeholder="Optional">
                 </div>
             </div>
         `;
@@ -862,89 +965,89 @@ function renderDriverCard(type, data = {}) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Inverter Name (Identifier)<span class="tooltip-icon" data-tooltip="Unique inverter identifier name in system topology.">?</span></label>
-                    <input type="text" class="driver-mqtt-inv-name" value="${name}" placeholder="e.g. aurora">
+                    <input type="text" class="driver-mqtt-inv-name" value="${escapeHtml(name)}" placeholder="e.g. aurora">
                 </div>
                 <div class="form-group">
                     <label>Broker Host / IP (Optional)<span class="tooltip-icon" data-tooltip="Dedicated MQTT broker IP address if different from main broker.">?</span></label>
-                    <input type="text" class="driver-mqtt-inv-broker" value="${broker}" placeholder="e.g. 192.168.1.5">
+                    <input type="text" class="driver-mqtt-inv-broker" value="${escapeHtml(broker)}" placeholder="e.g. 192.168.1.5">
                 </div>
                 <div class="form-group">
                     <label>Broker Port<span class="tooltip-icon" data-tooltip="MQTT broker TCP port for inverter topic subscription.">?</span></label>
-                    <input type="number" class="driver-mqtt-inv-port" value="${port}">
+                    <input type="number" class="driver-mqtt-inv-port" value="${escapeHtml(port)}">
                 </div>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label>Username<span class="tooltip-icon" data-tooltip="Broker basic auth username.">?</span></label>
-                    <input type="text" class="driver-mqtt-inv-user" value="${user}" placeholder="Optional">
+                    <input type="text" class="driver-mqtt-inv-user" value="${escapeHtml(user)}" placeholder="Optional">
                 </div>
                 <div class="form-group">
                     <label>Password<span class="tooltip-icon" data-tooltip="Broker basic auth password.">?</span></label>
-                    <input type="password" class="driver-mqtt-inv-pass" value="${pass}" placeholder="Optional">
+                    <input type="password" class="driver-mqtt-inv-pass" value="${escapeHtml(pass)}" placeholder="Optional">
                 </div>
             </div>
             <h4 style="margin-top: 15px; margin-bottom: 5px; color: var(--primary);">Configurable MQTT Topics (Inputs)</h4>
             <div class="form-row" style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
                 <div class="form-group">
                     <label>PV1 Power Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv1-power" value="${topicPV1Power}" placeholder="e.g. emon/aurora/power_in_1">
+                    <input type="text" class="driver-mqtt-inv-topic-pv1-power" value="${escapeHtml(topicPV1Power)}" placeholder="e.g. emon/aurora/power_in_1">
                 </div>
                 <div class="form-group">
                     <label>PV2 Power Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv2-power" value="${topicPV2Power}" placeholder="e.g. emon/aurora/power_in_2">
+                    <input type="text" class="driver-mqtt-inv-topic-pv2-power" value="${escapeHtml(topicPV2Power)}" placeholder="e.g. emon/aurora/power_in_2">
                 </div>
                 <div class="form-group">
                     <label>PV1 Voltage Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv1-voltage" value="${topicPV1Volt}">
+                    <input type="text" class="driver-mqtt-inv-topic-pv1-voltage" value="${escapeHtml(topicPV1Volt)}">
                 </div>
                 <div class="form-group">
                     <label>PV2 Voltage Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv2-voltage" value="${topicPV2Volt}">
+                    <input type="text" class="driver-mqtt-inv-topic-pv2-voltage" value="${escapeHtml(topicPV2Volt)}">
                 </div>
                 <div class="form-group">
                     <label>PV1 Current Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv1-current" value="${topicPV1Curr}">
+                    <input type="text" class="driver-mqtt-inv-topic-pv1-current" value="${escapeHtml(topicPV1Curr)}">
                 </div>
                 <div class="form-group">
                     <label>PV2 Current Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-pv2-current" value="${topicPV2Curr}">
+                    <input type="text" class="driver-mqtt-inv-topic-pv2-current" value="${escapeHtml(topicPV2Curr)}">
                 </div>
                 <div class="form-group">
                     <label>Grid Voltage Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-grid-voltage" value="${topicGridVolt}">
+                    <input type="text" class="driver-mqtt-inv-topic-grid-voltage" value="${escapeHtml(topicGridVolt)}">
                 </div>
                 <div class="form-group">
                     <label>Grid Current Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-grid-current" value="${topicGridCurr}">
+                    <input type="text" class="driver-mqtt-inv-topic-grid-current" value="${escapeHtml(topicGridCurr)}">
                 </div>
                 <div class="form-group">
                     <label>Grid Power Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-grid-power" value="${topicGridPow}">
+                    <input type="text" class="driver-mqtt-inv-topic-grid-power" value="${escapeHtml(topicGridPow)}">
                 </div>
                 <div class="form-group">
                     <label>Frequency Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-frequency" value="${topicFreq}">
+                    <input type="text" class="driver-mqtt-inv-topic-frequency" value="${escapeHtml(topicFreq)}">
                 </div>
                 <div class="form-group">
                     <label>Temperature Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-temperature" value="${topicTemp}">
+                    <input type="text" class="driver-mqtt-inv-topic-temperature" value="${escapeHtml(topicTemp)}">
                 </div>
                 <div class="form-group">
                     <label>Energy Today Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-energy-today" value="${topicEnergyToday}">
+                    <input type="text" class="driver-mqtt-inv-topic-energy-today" value="${escapeHtml(topicEnergyToday)}">
                 </div>
                 <div class="form-group">
                     <label>Energy Total Topic</label>
-                    <input type="text" class="driver-mqtt-inv-topic-energy-total" value="${topicEnergyTotal}">
+                    <input type="text" class="driver-mqtt-inv-topic-energy-total" value="${escapeHtml(topicEnergyTotal)}">
                 </div>
                 <div class="form-group" style="grid-column: span 2; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
                     <div>
                         <label>Battery Capacity Topic</label>
-                        <input type="text" class="driver-mqtt-inv-topic-battery-capacity" value="${topicBatCap}">
+                        <input type="text" class="driver-mqtt-inv-topic-battery-capacity" value="${escapeHtml(topicBatCap)}">
                     </div>
                     <div>
                         <label>Battery Power Topic</label>
-                        <input type="text" class="driver-mqtt-inv-topic-battery-power" value="${topicBatPow}">
+                        <input type="text" class="driver-mqtt-inv-topic-battery-power" value="${escapeHtml(topicBatPow)}">
                     </div>
                 </div>
             </div>
@@ -1152,6 +1255,9 @@ async function loadConfig(configData = null) {
             document.getElementById('battery-hysteresis').value = bat["min-charge-hysteresis"] !== undefined ? bat["min-charge-hysteresis"] : '';
             const marginVal = bat["auto-cost-margin"] !== undefined ? bat["auto-cost-margin"] : (bat["auto_cost_margin"] !== undefined ? bat["auto_cost_margin"] : '');
             document.getElementById('battery-auto-margin').value = (marginVal !== null && marginVal !== undefined) ? marginVal : '';
+            document.getElementById('battery-cycle-cost').value = bat["cycle-cost-cents"] ?? bat["cycle_cost_cents"] ?? '';
+            document.getElementById('battery-forecast-soc').checked = bat["forecast-soc-enabled"] === true || bat["forecast_soc_enabled"] === true;
+            document.getElementById('battery-forecast-safety').value = bat["forecast-solar-safety-factor"] ?? bat["forecast_solar_safety_factor"] ?? '';
 
             // Load Instant controls defaults
             const gridTarget = bat["grid-target"] || 0.0;
@@ -1222,7 +1328,6 @@ async function loadConfig(configData = null) {
                 }
             } else if (tType === 'amber') {
                 document.getElementById('amber-api-key').value = tariff["api-key"] || '';
-                document.getElementById('amber-site-id').value = tariff["site-id"] || '';
                 document.getElementById('amber-api-url').value = tariff["api-url"] || '';
                 document.getElementById('amber-neg-export-prevent').checked = tariff["negative-export-prevent"] === true;
                 
@@ -1235,6 +1340,13 @@ async function loadConfig(configData = null) {
                 document.getElementById('amber-high-price-discharge').checked = hpd;
                 toggleFormSection('amber-high-price-group', hpd);
                 document.getElementById('amber-high-price-threshold').value = tariff["high-price-threshold"] || '';
+
+                const hpDyn = tariff["high-price-dynamic"] === true;
+                document.getElementById('amber-high-price-dynamic').checked = hpDyn;
+                toggleFormSection('amber-dynamic-group', hpDyn);
+                document.getElementById('amber-high-price-reserve-soc').value = tariff["high-price-reserve-soc"] ?? '';
+                document.getElementById('amber-high-price-floor').value = tariff["high-price-floor"] ?? '';
+                document.getElementById('amber-solar-generation-start').value = tariff["solar-generation-start"] || '';
             }
         } else {
             document.getElementById('tariff-type').value = 'none';
@@ -1414,8 +1526,8 @@ function renderInverterConstraintCard(name, inv) {
 
     card.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 10px;">
-            <span class="card-subtitle" style="font-weight: bold; font-size: 1.1em; color: var(--accent);">Inverter: ${name}</span>
-            <input type="hidden" class="inv-name" value="${name}">
+            <span class="card-subtitle" style="font-weight: bold; font-size: 1.1em; color: var(--accent);">Inverter: ${escapeHtml(name)}</span>
+            <input type="hidden" class="inv-name" value="${escapeHtml(name)}">
         </div>
         <div style="flex: 1; display: flex; flex-direction: column; gap: 10px;">
             <div class="form-row">
@@ -1478,15 +1590,15 @@ function renderPeriodCard(pName, per) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Period Identifier<span class="tooltip-icon" data-tooltip="Custom label for this control period window (e.g. Peak, Demand, Off-Peak).">?</span></label>
-                    <input type="text" class="period-name" value="${pName}">
+                    <input type="text" class="period-name" value="${escapeHtml(pName)}">
                 </div>
                 <div class="form-group">
                     <label>Start Time<span class="tooltip-icon" data-tooltip="Start time of the period in HH:MM:SS 24-hour format.">?</span></label>
-                    <input type="text" class="period-start" value="${per.start || '00:00:00'}">
+                    <input type="text" class="period-start" value="${escapeHtml(per.start || '00:00:00')}">
                 </div>
                 <div class="form-group">
                     <label>End Time<span class="tooltip-icon" data-tooltip="End time of the period in HH:MM:SS 24-hour format.">?</span></label>
-                    <input type="text" class="period-end" value="${per.end || '23:59:59'}">
+                    <input type="text" class="period-end" value="${escapeHtml(per.end || '23:59:59')}">
                 </div>
                 <div class="form-group">
                     <label>Min SOC (%)<span class="tooltip-icon" data-tooltip="Target minimum battery State of Charge percentage during this period.">?</span></label>
@@ -1557,15 +1669,15 @@ function renderTariffTOUPeriodCard(pName, per) {
             <div class="form-row">
                 <div class="form-group">
                     <label>Period Name<span class="tooltip-icon" data-tooltip="Label for this tariff pricing window (e.g. Peak, Shoulder, Off-Peak).">?</span></label>
-                    <input type="text" class="tariff-period-name" value="${pName}">
+                    <input type="text" class="tariff-period-name" value="${escapeHtml(pName)}">
                 </div>
                 <div class="form-group">
                     <label>Start Time<span class="tooltip-icon" data-tooltip="Start time of tariff rate in HH:MM:SS 24-hour format.">?</span></label>
-                    <input type="text" class="tariff-period-start" value="${per.start || '00:00:00'}">
+                    <input type="text" class="tariff-period-start" value="${escapeHtml(per.start || '00:00:00')}">
                 </div>
                 <div class="form-group">
                     <label>End Time<span class="tooltip-icon" data-tooltip="End time of tariff rate in HH:MM:SS 24-hour format.">?</span></label>
-                    <input type="text" class="tariff-period-end" value="${per.end || '23:59:59'}">
+                    <input type="text" class="tariff-period-end" value="${escapeHtml(per.end || '23:59:59')}">
                 </div>
                 <div class="form-group">
                     <label>Import Rate (c/kWh)<span class="tooltip-icon" data-tooltip="Grid import purchase cost rate in cents per kWh during this period.">?</span></label>
@@ -1624,9 +1736,9 @@ function renderPvArrayCard(array) {
 
     card.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 10px; margin-bottom: 10px;">
-            <span class="card-subtitle" style="font-weight: bold; font-size: 1.1em; color: var(--accent);">${array.name}</span>
+            <span class="card-subtitle" style="font-weight: bold; font-size: 1.1em; color: var(--accent);">${escapeHtml(array.name)}</span>
             <div style="display: flex; gap: 10px;">
-                <button class="sub-btn" onclick="inferOrientation('${array.name}', this)">Infer Tilt & Azimuth</button>
+                <button class="sub-btn" data-array-name="${escapeHtml(array.name)}" onclick="inferOrientation(this.dataset.arrayName, this)">Infer Tilt & Azimuth</button>
                 ${copyButtonHtml}
                 <button class="sub-btn danger" onclick="clearPvArraySpecs(this)">Clear Specs</button>
             </div>
@@ -1638,7 +1750,7 @@ function renderPvArrayCard(array) {
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px;">
                 <div class="form-group">
                     <label>Array Name</label>
-                    <input type="text" class="array-name" value="${array.name}" readonly style="background: rgba(255,255,255,0.05); color: var(--text-muted);">
+                    <input type="text" class="array-name" value="${escapeHtml(array.name)}" readonly style="background: rgba(255,255,255,0.05); color: var(--text-muted);">
                 </div>
                 <div class="form-group">
                     <label>Capacity (W)</label>
@@ -1661,15 +1773,15 @@ function renderPvArrayCard(array) {
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px;">
                 <div class="form-group">
                     <label>Panel Brand<span class="tooltip-icon" data-tooltip="Solar panel manufacturer or brand name (e.g. JinkoSolar, Trina, Canadian Solar).">?</span></label>
-                    <input type="text" class="array-brand" value="${array.brand || ''}" placeholder="e.g. JinkoSolar">
+                    <input type="text" class="array-brand" value="${escapeHtml(array.brand || '')}" placeholder="e.g. JinkoSolar">
                 </div>
                 <div class="form-group">
                     <label>Panel Model<span class="tooltip-icon" data-tooltip="Solar panel model designation string (e.g. Tiger Neo 440W).">?</span></label>
-                    <input type="text" class="array-model" value="${array.model || ''}" placeholder="e.g. Tiger Neo">
+                    <input type="text" class="array-model" value="${escapeHtml(array.model || '')}" placeholder="e.g. Tiger Neo">
                 </div>
                 <div class="form-group">
                     <label>Installation Date<span class="tooltip-icon" data-tooltip="Commissioning or installation date for tracking panel age degradation.">?</span></label>
-                    <input type="date" class="array-install-date" value="${array["installation-date"] || array.installation_date || ''}">
+                    <input type="date" class="array-install-date" value="${escapeHtml(array["installation-date"] || array.installation_date || '')}">
                 </div>
                 <div class="form-group">
                     <label>Panel Quantity<span class="tooltip-icon" data-tooltip="Total panel count computed from Series Modules × Parallel Strings.">?</span></label>
@@ -1792,8 +1904,8 @@ function isTopicDisabledByNoPv(topic, config) {
 
 function getInverterCapacityKwh(invName, config) {
     if (!invName) return null;
-    if (typeof currentStatus !== 'undefined' && currentStatus && currentStatus.inverters && currentStatus.inverters[invName]) {
-        const calcCap = currentStatus.inverters[invName].calculated_battery_capacity;
+    if (typeof lastStatusData !== 'undefined' && lastStatusData && lastStatusData.inverters && lastStatusData.inverters[invName]) {
+        const calcCap = lastStatusData.inverters[invName].calculated_battery_capacity;
         if (calcCap !== undefined && calcCap !== null && !isNaN(calcCap) && calcCap > 0) {
             return calcCap;
         }
@@ -1825,8 +1937,8 @@ function getDefinedInverters(config) {
             }
         });
     }
-    if (typeof currentStatus !== 'undefined' && currentStatus && currentStatus.inverters) {
-        Object.keys(currentStatus.inverters).forEach(k => list.add(k));
+    if (typeof lastStatusData !== 'undefined' && lastStatusData && lastStatusData.inverters) {
+        Object.keys(lastStatusData.inverters).forEach(k => list.add(k));
     }
     return Array.from(list).sort((a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'}));
 }
@@ -2260,6 +2372,8 @@ async function saveConfiguration() {
     if (document.getElementById('battery-enable').checked) {
         const globalHystVal = parseInt(document.getElementById('battery-hysteresis').value);
         const autoMarginVal = parseFloat(document.getElementById('battery-auto-margin').value);
+        const cycleCostVal = parseFloat(document.getElementById('battery-cycle-cost').value);
+        const forecastSafetyVal = parseFloat(document.getElementById('battery-forecast-safety').value);
         cfg["Solax-BatteryControl"] = {
             source: document.getElementById('battery-source').value || null,
             timezone: document.getElementById('battery-tz').value || "UTC",
@@ -2268,6 +2382,9 @@ async function saveConfiguration() {
             "linked-batteries": document.getElementById('battery-linked').checked,
             "min-charge-hysteresis": isNaN(globalHystVal) ? null : globalHystVal,
             "auto-cost-margin": isNaN(autoMarginVal) ? null : autoMarginVal,
+            "cycle-cost-cents": isNaN(cycleCostVal) ? null : cycleCostVal,
+            "forecast-soc-enabled": document.getElementById('battery-forecast-soc').checked,
+            "forecast-solar-safety-factor": isNaN(forecastSafetyVal) ? null : forecastSafetyVal,
             inverter: {},
             period: {}
         };
@@ -2337,16 +2454,22 @@ async function saveConfiguration() {
             };
         } else if (tType === 'amber') {
             const apiUrlVal = document.getElementById('amber-api-url').value.trim();
+            const reserveSocRaw = document.getElementById('amber-high-price-reserve-soc').value.trim();
+            const floorRaw = document.getElementById('amber-high-price-floor').value.trim();
+            const solarStartRaw = document.getElementById('amber-solar-generation-start').value.trim();
             cfg["Solax-BatteryControl"].tariff = {
                 type: 'amber',
                 "api-key": document.getElementById('amber-api-key').value.trim(),
-                "site-id": document.getElementById('amber-site-id').value.trim(),
                 "api-url": apiUrlVal || null,
                 "negative-export-prevent": document.getElementById('amber-neg-export-prevent').checked,
                 "low-price-charge": document.getElementById('amber-low-price-charge').checked,
                 "low-price-threshold": parseFloat(document.getElementById('amber-low-price-threshold').value) || 0.0,
                 "high-price-discharge": document.getElementById('amber-high-price-discharge').checked,
-                "high-price-threshold": parseFloat(document.getElementById('amber-high-price-threshold').value) || 0.0
+                "high-price-threshold": parseFloat(document.getElementById('amber-high-price-threshold').value) || 0.0,
+                "high-price-dynamic": document.getElementById('amber-high-price-dynamic').checked,
+                "high-price-reserve-soc": reserveSocRaw !== '' ? parseInt(reserveSocRaw, 10) : null,
+                "high-price-floor": floorRaw !== '' ? parseFloat(floorRaw) : null,
+                "solar-generation-start": solarStartRaw !== '' ? (solarStartRaw.length === 5 ? solarStartRaw + ':00' : solarStartRaw) : null
             };
         } else {
             cfg["Solax-BatteryControl"].tariff = null;
@@ -2464,7 +2587,7 @@ async function saveConfiguration() {
         if (resp.ok) {
             showApplySavedFeedback();
             currentConfig = cfg;
-            loadConfig();
+            await loadConfig();
         } else {
             const err = await resp.text();
             alert(`Failed to apply configuration: ${err}`);
@@ -2550,6 +2673,11 @@ async function testMqttConnection() {
     const port = parseInt(document.getElementById('mqtt-port').value, 10) || 1883;
     const username = document.getElementById('mqtt-username').value.trim() || null;
     const password = document.getElementById('mqtt-password').value.trim() || null;
+    if (password === '********') {
+        resultEl.innerText = "Please re-enter the MQTT password to test the connection (redacted password cannot be verified).";
+        resultEl.style.color = "var(--warning, #f59e0b)";
+        return;
+    }
     const baseTopic = document.getElementById('mqtt-base').value.trim() || "sensors";
     const haDiscovery = document.getElementById('mqtt-ha-discovery').checked;
     const haPrefix = document.getElementById('mqtt-ha-prefix').value.trim() || "homeassistant";
@@ -3470,8 +3598,8 @@ function renderTunedParametersComparison() {
     }
 
     let evolvedParamsForMonth = currentEvolvedParams;
-    let currentControl = currentConfig.battery_control || {};
-    let currentEvolved = currentControl.evolved_heuristic || {};
+    let currentControl = currentConfig["Solax-BatteryControl"] || currentConfig.battery_control || {};
+    let currentEvolved = currentControl["evolved-heuristic"] || currentControl.evolved_heuristic || {};
 
     if (isMonthly) {
         containerEl.style.display = 'flex';
@@ -3493,8 +3621,8 @@ function renderTunedParametersComparison() {
             <option value="${m}" ${m === selectedResultsMonth ? "selected" : ""}>${monthNames[m] || 'Month ' + m}</option>
         `).join('');
 
-        const currentMonthlyMap = currentControl.evolved_heuristic_monthly || {};
-        currentEvolved = currentMonthlyMap[selectedResultsMonth] || currentControl.evolved_heuristic || {};
+        const currentMonthlyMap = currentControl["evolved-heuristic-monthly"] || currentControl.evolved_heuristic_monthly || {};
+        currentEvolved = currentMonthlyMap[selectedResultsMonth] || currentControl["evolved-heuristic"] || currentControl.evolved_heuristic || {};
         evolvedParamsForMonth = currentEvolvedParams[selectedResultsMonth] || {};
     } else {
         containerEl.style.display = 'none';
@@ -3654,8 +3782,8 @@ function closeHistorySettingsModal() {
 
 async function saveHistorySettingsAndClose() {
     closeHistorySettingsModal();
-    if (typeof applyConfig === 'function') {
-        await applyConfig();
+    if (typeof saveConfiguration === 'function') {
+        await saveConfiguration();
     }
 }
 
@@ -3692,6 +3820,10 @@ function applyCustomHistoryRange() {
 }
 
 async function fetchAndRenderHistoryCharts() {
+    if ((!currentConfig || Object.keys(currentConfig).length === 0) && typeof loadConfig === 'function') {
+        await loadConfig();
+    }
+
     let now = Math.floor(Date.now() / 1000);
     let startTs = now - 86400;
     let endTs = now;
@@ -3803,13 +3935,18 @@ function renderHistoryCharts(records, startTs, endTs) {
     const batterySocTopics = Array.from(batterySocTopicsSet).sort();
     const batteryPowerTopics = Array.from(batteryPowerTopicsSet).sort();
 
+    const configuredSource = (typeof currentConfig !== 'undefined' && currentConfig?.['Solax-BatteryControl']?.source)
+        ? String(currentConfig['Solax-BatteryControl'].source).toLowerCase()
+        : null;
+
     const bucketMap = new Map();
     for (let ts = Math.floor(startTs / bucketSize) * bucketSize; ts <= endTs; ts += bucketSize) {
         bucketMap.set(ts, {
             solarMap: new Map(),
             batterySocMap: new Map(),
             batteryPowerMap: new Map(),
-            gridPowerList: [],
+            mainsGridPowerList: [],
+            fallbackGridPowerList: [],
             houseUsageList: []
         });
     }
@@ -3822,7 +3959,8 @@ function renderHistoryCharts(records, startTs, endTs) {
                 solarMap: new Map(),
                 batterySocMap: new Map(),
                 batteryPowerMap: new Map(),
-                gridPowerList: [],
+                mainsGridPowerList: [],
+                fallbackGridPowerList: [],
                 houseUsageList: []
             };
             bucketMap.set(bTs, entry);
@@ -3843,8 +3981,13 @@ function renderHistoryCharts(records, startTs, endTs) {
             const currentList = entry.batteryPowerMap.get(r.topic) || [];
             currentList.push(r.value);
             entry.batteryPowerMap.set(r.topic, currentList);
-        } else if (r.topic === 'MainsMeter/Total active power' || tLower.includes('total active power') || tLower.includes('grid power') || tLower.includes('measured power')) {
-            entry.gridPowerList.push(r.value);
+        } else if (
+            (configuredSource && (tLower === `${configuredSource}/total system power` || tLower === `${configuredSource}/total active power`)) ||
+            (!configuredSource && (tLower.endsWith('/total active power') || tLower.endsWith('/total system power')))
+        ) {
+            entry.mainsGridPowerList.push(r.value);
+        } else if (tLower.endsWith('/total active power') || tLower.endsWith('/total system power')) {
+            entry.fallbackGridPowerList.push(r.value);
         } else if (r.topic === 'aggregate/Usage' || r.topic === 'sensors/aggregate/Usage' || tLower.endsWith('/usage')) {
             entry.houseUsageList.push(r.value);
         }
@@ -3879,8 +4022,9 @@ function renderHistoryCharts(records, startTs, endTs) {
         }
 
         let gridKw = 0;
-        if (b.gridPowerList.length > 0) {
-            gridKw = (b.gridPowerList.reduce((acc, v) => acc + v, 0) / b.gridPowerList.length) / 1000.0;
+        const activeGridList = b.mainsGridPowerList.length > 0 ? b.mainsGridPowerList : b.fallbackGridPowerList;
+        if (activeGridList.length > 0) {
+            gridKw = (activeGridList.reduce((acc, v) => acc + v, 0) / activeGridList.length) / 1000.0;
         }
 
         let usageKw = 0;
@@ -4110,7 +4254,7 @@ function renderHistoryCharts(records, startTs, endTs) {
                                 let label = context.dataset.label || '';
                                 if (label) label += ': ';
                                 if (context.parsed.y !== null) {
-                                    label += cfg.unit === '%' ? context.parsed.y.toFixed(1) + '%' : context.parsed.y.toFixed(2) + ' kW';
+                                    label += cfg.unit === '%' ? context.parsed.y.toFixed(1) + '%' : context.parsed.y.toFixed(2) + ' ' + (cfg.unit || 'kW');
                                 }
                                 return label;
                             }

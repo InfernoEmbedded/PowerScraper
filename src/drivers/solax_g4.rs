@@ -1,6 +1,4 @@
 use crate::config::{MqttBrokerConfig, SolaxG4ModbusConfig};
-use crate::mqtt_helper::create_mqtt_client;
-use rumqttc::{Event, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -21,6 +19,29 @@ async fn resolve_address(host: &str) -> std::io::Result<std::net::SocketAddr> {
     }
 }
 
+async fn io_with_timeout<F, T>(
+    io_timeout: Duration,
+    cancel_token: &CancellationToken,
+    fut: F,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    tokio::select! {
+        _ = cancel_token.cancelled() => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Cancelled",
+        )),
+        res = tokio::time::timeout(io_timeout, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Operation timed out",
+            )),
+        },
+    }
+}
+
 pub async fn run_solax_g4_driver(
     inverter_name: String,
     hostname: String,
@@ -29,108 +50,80 @@ pub async fn run_solax_g4_driver(
     tx_telemetry: tokio::sync::mpsc::Sender<crate::dispatch_manager::TelemetryBatch>,
     cancel_token: CancellationToken,
 ) {
-    let base_topic = mqtt_config
-        .base_topic
-        .clone()
-        .unwrap_or_else(|| "sensors".to_string());
-    let client_id = format!("powerscraper-g4-{}", inverter_name);
-    let (mqtt_client, mut eventloop) = create_mqtt_client(&client_id, &mqtt_config);
-
     let ctx_opt: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
     let requested_battery_power = Arc::new(Mutex::new(0i32));
+
+    let io_timeout = if config.timeout.is_finite() && config.timeout > 0.0 {
+        Duration::from_secs_f64(config.timeout)
+    } else {
+        eprintln!(
+            "[SolaxG4 Log] Driver [{}] invalid timeout {}, falling back to 5.0s",
+            inverter_name, config.timeout
+        );
+        Duration::from_secs_f64(5.0)
+    };
 
     // Handle handshake if installer_password is configured
     if let Some(password) = config.installer_password {
         let mut lock = ctx_opt.lock().await;
-        if let Ok(addr) = resolve_address(&hostname).await {
-            if let Ok(mut ctx) = tcp::connect(addr).await {
-                // Address 0x0000 is UnlockPassword in G4
-                let _ = ctx.write_single_register(0x0000, password).await;
-                *lock = Some(ctx);
-            }
-        }
-    }
-
-    // Subscribe to command topic
-    let command_topic = format!("{}/{}/command/charge_battery", base_topic, inverter_name);
-    if let Err(e) = mqtt_client
-        .subscribe(&command_topic, QoS::AtLeastOnce)
-        .await
-    {
-        println!(
-            "Driver [{}] failed to subscribe to command topic: {}",
-            inverter_name, e
-        );
-    }
-
-    // Publish Home Assistant auto-discovery for charge_battery command
-    crate::mqtt_helper::publish_home_assistant_discovery(
-        &mqtt_client,
-        &mqtt_config,
-        &inverter_name,
-        "charge_battery",
-        true,
-    )
-    .await;
-
-    // Spawn MQTT handler task
-    let req_power_clone = requested_battery_power.clone();
-    let inverter_name_clone = inverter_name.clone();
-    let cancel_token_clone = cancel_token.clone();
-    let mqtt_client_clone = mqtt_client.clone();
-    let command_topic_clone = command_topic.clone();
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = cancel_token_clone.cancelled() => break,
-                res = eventloop.poll() => {
-                    match res {
-                        Ok(notification) => {
-                            match notification {
-                                Event::Incoming(Packet::ConnAck(_)) => {
-                                    if let Err(e) = mqtt_client_clone
-                                        .subscribe(&command_topic_clone, QoS::AtLeastOnce)
-                                        .await
-                                    {
-                                        eprintln!(
-                                            "Driver [{}] failed to re-subscribe to command topic on ConnAck: {}",
-                                            inverter_name_clone, e
-                                        );
-                                    }
-                                }
-                                Event::Incoming(Packet::Publish(publish)) => {
-                                    if publish.topic == command_topic_clone {
-                                        let payload = String::from_utf8_lossy(&publish.payload);
-                                        if let Ok(power) = payload.trim().parse::<i32>() {
-                                            *req_power_clone.lock().await = power;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            println!(
-                                "Driver [{}] MQTT eventloop error: {}",
-                                inverter_name_clone, e
+        match io_with_timeout(io_timeout, &cancel_token, resolve_address(&hostname)).await {
+            Ok(addr) => {
+                match io_with_timeout(io_timeout, &cancel_token, tcp::connect(addr)).await {
+                    Ok(mut ctx) => {
+                        // Address 0x0000 is UnlockPassword in G4
+                        if let Err(e) = io_with_timeout(
+                            io_timeout,
+                            &cancel_token,
+                            ctx.write_single_register(0x0000, password),
+                        )
+                        .await
+                        {
+                            eprintln!(
+                                "[SolaxG4 Log] Driver [{}] handshake unlock write (0x0000) failed: {}",
+                                inverter_name, e
                             );
-                            tokio::select! {
-                                _ = cancel_token_clone.cancelled() => break,
-                                _ = sleep(Duration::from_millis(500)) => {}
-                            }
                         }
+                        *lock = Some(ctx);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[SolaxG4 Log] Driver [{}] handshake connect failed: {}",
+                            inverter_name, e
+                        );
                     }
                 }
             }
+            Err(e) => {
+                eprintln!(
+                    "[SolaxG4 Log] Driver [{}] handshake resolve failed: {}",
+                    inverter_name, e
+                );
+            }
         }
-    });
+    }
+
+    crate::drivers::modbus_common::spawn_inverter_command_listener(
+        "SolaxG4 Log",
+        "powerscraper-g4",
+        inverter_name.clone(),
+        mqtt_config,
+        requested_battery_power.clone(),
+        cancel_token.clone(),
+    )
+    .await;
 
     // Main poll loop
     let mut power_budgets = VecDeque::new();
     let avg_samples = config.power_budget_avg_samples.unwrap_or(30);
-    let poll_interval = Duration::from_secs_f64(config.poll_period);
-    let mut discovered_metrics = std::collections::HashSet::new();
+    let poll_interval = if config.poll_period.is_finite() && config.poll_period > 0.0 {
+        Duration::from_secs_f64(config.poll_period)
+    } else {
+        eprintln!(
+            "[SolaxG4 Log] Driver [{}] invalid poll_period {}, falling back to 1.0s",
+            inverter_name, config.poll_period
+        );
+        Duration::from_secs_f64(1.0)
+    };
     let mut consecutive_errors = 0u32;
     let mut last_written_power: Option<i32> = None;
     let mut last_write_time: Option<std::time::Instant> = None;
@@ -144,16 +137,18 @@ pub async fn run_solax_g4_driver(
         let read_res = {
             let mut lock = ctx_opt.lock().await;
             if lock.is_none() {
-                match resolve_address(&hostname).await {
-                    Ok(addr) => match tcp::connect(addr).await {
-                        Ok(ctx) => {
-                            *lock = Some(ctx);
-                            consecutive_errors = 0;
+                match io_with_timeout(io_timeout, &cancel_token, resolve_address(&hostname)).await {
+                    Ok(addr) => {
+                        match io_with_timeout(io_timeout, &cancel_token, tcp::connect(addr)).await {
+                            Ok(ctx) => {
+                                *lock = Some(ctx);
+                                consecutive_errors = 0;
+                            }
+                            Err(e) => {
+                                println!("Driver [{}] failed to connect: {}", inverter_name, e);
+                            }
                         }
-                        Err(e) => {
-                            println!("Driver [{}] failed to connect: {}", inverter_name, e);
-                        }
-                    },
+                    }
                     Err(e) => {
                         println!("Driver [{}] failed to resolve: {}", inverter_name, e);
                     }
@@ -164,9 +159,29 @@ pub async fn run_solax_g4_driver(
                     crate::web_server::pop_pending_modbus_write(&inverter_name)
                 {
                     let pwd = config.installer_password.unwrap_or(2014);
-                    let _ = ctx.write_single_register(0x0000, pwd).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if let Err(e) = ctx.write_single_register(reg, val).await {
+                    if let Err(e) = io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.write_single_register(0x0000, pwd),
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "[SolaxG4 Log] Driver [{}] manual write unlock (0x0000) failed: {}",
+                            inverter_name, e
+                        );
+                    }
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => break,
+                        _ = sleep(Duration::from_millis(50)) => {}
+                    }
+                    if let Err(e) = io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.write_single_register(reg, val),
+                    )
+                    .await
+                    {
                         eprintln!(
                             "[SolaxG4 Log] Driver [{}] manual write ({:#06x}, {}) failed: {}",
                             inverter_name, reg, val, e
@@ -186,45 +201,109 @@ pub async fn run_solax_g4_driver(
                     _ => true,
                 };
 
-                if needs_update {
+                let mut reset_connection = false;
+                if needs_update && !cancel_token.is_cancelled() {
                     if req_power != 0 {
                         // 1. Write 1 to ModbusPowerControl (0x007C) to enable remote control
-                        let _ = ctx.write_single_register(0x007C, 1).await;
                         // 2. Write 1 to TargetSetType (0x007D) to activate power setpoint
-                        let _ = ctx.write_single_register(0x007D, 1).await;
                         // 3. Write 30s to RemoteCtrlTimeOut (0x0088)
-                        let _ = ctx.write_single_register(0x0088, 30).await;
-                        // 4. Write requested power as int32 LSB at 0x007E, MSB at 0x007F (Positive = charge, Negative = discharge)
-                        let low_word = (req_power & 0xFFFF) as u16;
-                        let high_word = ((req_power >> 16) & 0xFFFF) as u16;
-                        if ctx
-                            .write_multiple_registers(0x007E, &[low_word, high_word])
+                        for &(reg, val) in &[(0x007C, 1u16), (0x007D, 1u16), (0x0088, 30u16)] {
+                            if let Err(e) = io_with_timeout(
+                                io_timeout,
+                                &cancel_token,
+                                ctx.write_single_register(reg, val),
+                            )
                             .await
-                            .is_ok()
-                        {
-                            last_written_power = Some(req_power);
-                            last_write_time = Some(std::time::Instant::now());
+                            {
+                                eprintln!(
+                                    "[SolaxG4 Log] Driver [{}] write_single_register(0x{:04X}, {}) failed: {}",
+                                    inverter_name, reg, val, e
+                                );
+                                reset_connection = true;
+                                break;
+                            }
+                        }
+                        if !reset_connection {
+                            // 4. Write requested power as int32 LSB at 0x007E, MSB at 0x007F (Positive = charge, Negative = discharge)
+                            let low_word = (req_power & 0xFFFF) as u16;
+                            let high_word = ((req_power >> 16) & 0xFFFF) as u16;
+                            if let Err(e) = io_with_timeout(
+                                io_timeout,
+                                &cancel_token,
+                                ctx.write_multiple_registers(0x007E, &[low_word, high_word]),
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "[SolaxG4 Log] Driver [{}] write_multiple_registers(0x007E, [{}, {}]) failed: {}",
+                                    inverter_name, low_word, high_word, e
+                                );
+                                reset_connection = true;
+                            }
                         }
                     } else {
                         // If power is 0, reset targets and return to standard self-use
-                        let _ = ctx.write_multiple_registers(0x007E, &[0u16, 0u16]).await;
-                        let _ = ctx.write_single_register(0x007C, 0).await;
-                        last_written_power = Some(0);
+                        if let Err(e) = io_with_timeout(
+                            io_timeout,
+                            &cancel_token,
+                            ctx.write_multiple_registers(0x007E, &[0u16, 0u16]),
+                        )
+                        .await
+                        {
+                            eprintln!(
+                                "[SolaxG4 Log] Driver [{}] write_multiple_registers(0x007E, [0, 0]) failed: {}",
+                                inverter_name, e
+                            );
+                            reset_connection = true;
+                        }
+                        if !reset_connection {
+                            if let Err(e) = io_with_timeout(
+                                io_timeout,
+                                &cancel_token,
+                                ctx.write_single_register(0x007C, 0),
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "[SolaxG4 Log] Driver [{}] write_single_register(0x007C, 0) failed: {}",
+                                    inverter_name, e
+                                );
+                                reset_connection = true;
+                            }
+                        }
+                    }
+
+                    if !reset_connection {
+                        last_written_power = Some(req_power);
                         last_write_time = Some(std::time::Instant::now());
                     }
                 }
 
-                match ctx.read_input_registers(0, 0x72).await {
-                    Ok(regs) => {
-                        consecutive_errors = 0;
-                        Ok(regs)
-                    }
-                    Err(e) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= 3 {
-                            *lock = None; // Reset on 3 consecutive failures
+                if reset_connection {
+                    *lock = None;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "Failed to write Modbus registers",
+                    ))
+                } else {
+                    match io_with_timeout(
+                        io_timeout,
+                        &cancel_token,
+                        ctx.read_input_registers(0, 0x72),
+                    )
+                    .await
+                    {
+                        Ok(regs) => {
+                            consecutive_errors = 0;
+                            Ok(regs)
                         }
-                        Err(e)
+                        Err(e) => {
+                            consecutive_errors += 1;
+                            if consecutive_errors >= 3 {
+                                *lock = None; // Reset on 3 consecutive failures
+                            }
+                            Err(e)
+                        }
                     }
                 }
             } else {
@@ -273,7 +352,7 @@ pub async fn run_solax_g4_driver(
                         inv.last_updated = Some(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
+                                .unwrap_or_default()
                                 .as_secs(),
                         );
                     }
@@ -303,26 +382,12 @@ pub async fn run_solax_g4_driver(
                             timestamp: chrono::Utc::now().timestamp(),
                             metrics: numeric_metrics,
                         };
-                        let _ = tx_telemetry.try_send(batch);
-                    }
-
-                    for (metric, val) in vals {
-                        if !discovered_metrics.contains(&metric) {
-                            crate::mqtt_helper::publish_home_assistant_discovery(
-                                &mqtt_client,
-                                &mqtt_config,
-                                &inverter_name,
-                                &metric,
-                                false,
-                            )
-                            .await;
-                            discovered_metrics.insert(metric.clone());
+                        if let Err(e) = tx_telemetry.try_send(batch) {
+                            eprintln!(
+                                "[SolaxG4 Log] Driver [{}] failed to send telemetry batch: {}",
+                                inverter_name, e
+                            );
                         }
-
-                        let topic = format!("{}/{}/{}", base_topic, inverter_name, metric);
-                        let _ = mqtt_client
-                            .publish(&topic, QoS::AtMostOnce, false, val)
-                            .await;
                     }
                 }
             }

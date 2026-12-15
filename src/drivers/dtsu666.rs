@@ -6,6 +6,15 @@ use tokio_modbus::prelude::Slave;
 use tokio_serial::{ClearBuffer, Parity, SerialPort, SerialStream, StopBits};
 use tokio_util::sync::CancellationToken;
 
+fn safe_duration(secs: f64, default_secs: f64) -> Duration {
+    let val = if secs.is_finite() && secs > 0.0 {
+        secs.max(0.05)
+    } else {
+        default_secs
+    };
+    Duration::from_secs_f64(val)
+}
+
 fn float32(registers: &[u16], base: usize, addr: usize) -> f32 {
     let low = registers[addr - base];
     let high = registers[addr - base + 1];
@@ -37,9 +46,9 @@ async fn connect_serial_meter(
     let builder = tokio_serial::new(port_path, config.baud)
         .parity(serial_parity)
         .stop_bits(serial_stopbits)
-        .timeout(Duration::from_secs_f64(config.timeout));
+        .timeout(safe_duration(config.timeout, 1.0));
 
-    let mut port = SerialStream::open(&builder)?;
+    let port = SerialStream::open(&builder)?;
     let _ = port.clear(ClearBuffer::All);
     let ctx = rtu::attach_slave(port, Slave(1));
     Ok(ctx)
@@ -52,7 +61,7 @@ pub async fn run_dtsu666_driver(
     cancel_token: CancellationToken,
 ) {
     let device_name = port_path.replace("/dev/tty", "");
-    let poll_interval = Duration::from_secs_f64(config.poll_period);
+    let poll_interval = safe_duration(config.poll_period, 1.0);
     let mut ctx_opt: Option<Context> = None;
     let mut last_successful_read = tokio::time::Instant::now();
     let watchdog_timeout = Duration::from_secs(180); // 3 minutes watchdog
@@ -138,17 +147,19 @@ pub async fn run_dtsu666_driver(
         }
 
         let ctx = ctx_opt.as_mut().unwrap();
-        let timeout_dur = Duration::from_secs_f64(config.timeout);
-        let read_res = tokio::time::timeout(timeout_dur, async {
-            // Split into <= 60 register chunks to comply with Modbus RTU transaction limits
-            let part1 = ctx.read_input_registers(0x2000, 40).await?;
-            let part2 = ctx.read_input_registers(0x2028, 42).await?;
-            let mut reg1 = part1;
-            reg1.extend(part2);
-            let reg2 = ctx.read_input_registers(0x401E, 52).await?;
-            Ok::<_, std::io::Error>((reg1, reg2))
-        })
-        .await;
+        let timeout_dur = safe_duration(config.timeout, 1.0);
+        let read_res = tokio::select! {
+            _ = cancel_token.cancelled() => break,
+            res = tokio::time::timeout(timeout_dur, async {
+                // Split into <= 60 register chunks to comply with Modbus RTU transaction limits
+                let part1 = ctx.read_input_registers(0x2000, 40).await?;
+                let part2 = ctx.read_input_registers(0x2028, 42).await?;
+                let mut reg1 = part1;
+                reg1.extend(part2);
+                let reg2 = ctx.read_input_registers(0x401E, 52).await?;
+                Ok::<_, std::io::Error>((reg1, reg2))
+            }) => res,
+        };
 
         match read_res {
             Ok(Ok((reg1, reg2))) => {
@@ -273,7 +284,6 @@ pub async fn run_dtsu666_driver(
                     }
                 }
                 if !numeric_metrics.is_empty() {
-                    let metric_count = numeric_metrics.len();
                     let batch = crate::dispatch_manager::TelemetryBatch {
                         device_name: device_name.clone(),
                         timestamp: chrono::Utc::now().timestamp(),

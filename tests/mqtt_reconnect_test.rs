@@ -7,24 +7,47 @@ use PowerScraper::forwarders::MQTTForwarder;
 use rumqttc::{AsyncClient, MqttOptions, QoS};
 use std::fs::File;
 use std::io::Write;
+use std::net::TcpStream;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+static NEXT_BROKER_ID: AtomicUsize = AtomicUsize::new(1);
+
 struct MosquittoServer {
     child: Child,
     conf_path: String,
     mosquitto_bin: String,
-    _port: u16,
+    port: u16,
 }
 
 impl MosquittoServer {
+    fn wait_for_ready(port: u16, child: &mut Child) {
+        let addr = ("127.0.0.1", port);
+        for _ in 0..100 {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("Mosquitto exited prematurely with status: {}", status);
+            }
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "Timed out waiting for mosquitto to listen on 127.0.0.1:{}",
+            port
+        );
+    }
+
     fn start(port: u16) -> Self {
         let _ = std::fs::create_dir_all("target");
+        let id = NEXT_BROKER_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
         let conf_content = format!("listener {}\nallow_anonymous true\n", port);
-        let conf_path = format!("target/mosquitto_test_{}.conf", port);
+        let conf_path = format!("target/mosquitto_test_{}_{}_{}.conf", pid, id, port);
         {
             let mut file = File::create(&conf_path).expect("Failed to create mosquitto conf");
             file.write_all(conf_content.as_bytes())
@@ -33,7 +56,7 @@ impl MosquittoServer {
             file.sync_all().expect("Failed to sync mosquitto conf");
         }
 
-        let mosquitto_bin = format!("target/mosquitto_bin_{}", port);
+        let mosquitto_bin = format!("target/mosquitto_bin_{}_{}_{}", pid, id, port);
         if let Err(e) = std::fs::copy("/usr/sbin/mosquitto", &mosquitto_bin) {
             eprintln!(
                 "Warning: Failed to copy mosquitto to {}: {}",
@@ -41,26 +64,28 @@ impl MosquittoServer {
             );
         }
 
-        let child = Command::new(&mosquitto_bin)
+        let mut child = Command::new(&mosquitto_bin)
             .arg("-c")
             .arg(&conf_path)
             .spawn()
             .or_else(|_| Command::new("mosquitto").arg("-c").arg(&conf_path).spawn())
             .expect("Failed to start mosquitto broker");
 
+        Self::wait_for_ready(port, &mut child);
+
         MosquittoServer {
             child,
             conf_path,
             mosquitto_bin,
-            _port: port,
+            port,
         }
     }
 
     fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        std::thread::sleep(Duration::from_millis(300));
-        self.child = Command::new(&self.mosquitto_bin)
+        std::thread::sleep(Duration::from_millis(100));
+        let mut child = Command::new(&self.mosquitto_bin)
             .arg("-c")
             .arg(&self.conf_path)
             .spawn()
@@ -71,6 +96,9 @@ impl MosquittoServer {
                     .spawn()
             })
             .expect("Failed to restart mosquitto broker");
+
+        Self::wait_for_ready(self.port, &mut child);
+        self.child = child;
     }
 }
 
@@ -111,6 +139,7 @@ async fn test_mqtt_inverter_status_and_reconnect() {
         base_topic: Some("sensors".to_string()),
         home_assistant_discovery: Some(false),
         home_assistant_prefix: None,
+        ..Default::default()
     };
 
     let inverter_name = "test-inv".to_string();
@@ -171,7 +200,7 @@ async fn test_mqtt_inverter_status_and_reconnect() {
 
     // Connect test publisher
     let (test_client, mut test_eventloop) = create_publisher("test-pub-inverter-1", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop.poll().await {} });
+    tokio::spawn(async move { while test_eventloop.poll().await.is_ok() {} });
 
     // 1. Publish initial metrics
     test_client
@@ -237,7 +266,7 @@ async fn test_mqtt_inverter_status_and_reconnect() {
 
     // Connect new test publisher after broker restart
     let (test_client2, mut test_eventloop2) = create_publisher("test-pub-inverter-2", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop2.poll().await {} });
+    tokio::spawn(async move { while test_eventloop2.poll().await.is_ok() {} });
     sleep(Duration::from_millis(500)).await;
 
     // Publish new metrics after reconnect in a loop until received
@@ -248,13 +277,11 @@ async fn test_mqtt_inverter_status_and_reconnect() {
             .await;
         if let Ok(Some(batch)) =
             tokio::time::timeout(Duration::from_millis(300), rx_telemetry.recv()).await
+            && let Some(val) = batch.metrics.get("PV1 Power")
+            && *val == 4500.0
         {
-            if let Some(val) = batch.metrics.get("PV1 Power") {
-                if *val == 4500.0 {
-                    post_reconnect_pv1 = Some(*val);
-                    break;
-                }
-            }
+            post_reconnect_pv1 = Some(*val);
+            break;
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -296,6 +323,7 @@ async fn test_mqtt_meter_reconnect() {
         base_topic: Some("sensors".to_string()),
         home_assistant_discovery: Some(false),
         home_assistant_prefix: None,
+        ..Default::default()
     };
 
     let meter_config = MQTTPowerMeterDeviceConfig {
@@ -333,7 +361,7 @@ async fn test_mqtt_meter_reconnect() {
     sleep(Duration::from_millis(600)).await;
 
     let (test_client, mut test_eventloop) = create_publisher("test-pub-meter-1", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop.poll().await {} });
+    tokio::spawn(async move { while test_eventloop.poll().await.is_ok() {} });
 
     test_client
         .publish("meter/total", QoS::AtLeastOnce, false, "2500.0")
@@ -344,11 +372,10 @@ async fn test_mqtt_meter_reconnect() {
     for _ in 0..15 {
         if let Ok(Some(batch)) =
             tokio::time::timeout(Duration::from_millis(500), rx_telemetry.recv()).await
+            && let Some(v) = batch.metrics.get("Total system power")
         {
-            if let Some(v) = batch.metrics.get("Total system power") {
-                initial_val = Some(*v);
-                break;
-            }
+            initial_val = Some(*v);
+            break;
         }
     }
     assert_eq!(initial_val, Some(2500.0));
@@ -359,7 +386,7 @@ async fn test_mqtt_meter_reconnect() {
     sleep(Duration::from_millis(1500)).await;
 
     let (test_client2, mut test_eventloop2) = create_publisher("test-pub-meter-2", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop2.poll().await {} });
+    tokio::spawn(async move { while test_eventloop2.poll().await.is_ok() {} });
     sleep(Duration::from_millis(500)).await;
 
     let mut post_reconnect_val = None;
@@ -369,13 +396,11 @@ async fn test_mqtt_meter_reconnect() {
             .await;
         if let Ok(Some(batch)) =
             tokio::time::timeout(Duration::from_millis(300), rx_telemetry.recv()).await
+            && let Some(v) = batch.metrics.get("Total system power")
+            && *v == 3100.0
         {
-            if let Some(v) = batch.metrics.get("Total system power") {
-                if *v == 3100.0 {
-                    post_reconnect_val = Some(*v);
-                    break;
-                }
-            }
+            post_reconnect_val = Some(*v);
+            break;
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -404,6 +429,7 @@ async fn test_mqtt_forwarder_reconnect() {
         base_topic: Some("sensors".to_string()),
         home_assistant_discovery: Some(false),
         home_assistant_prefix: None,
+        ..Default::default()
     };
 
     let (_tx_input, rx_input) = tokio::sync::mpsc::channel(100);
@@ -420,7 +446,7 @@ async fn test_mqtt_forwarder_reconnect() {
     sleep(Duration::from_millis(600)).await;
 
     let (test_client, mut test_eventloop) = create_publisher("test-pub-fwd-1", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop.poll().await {} });
+    tokio::spawn(async move { while test_eventloop.poll().await.is_ok() {} });
 
     let mut received_cmd = None;
     for _ in 0..20 {
@@ -452,7 +478,7 @@ async fn test_mqtt_forwarder_reconnect() {
     sleep(Duration::from_millis(1500)).await;
 
     let (test_client2, mut test_eventloop2) = create_publisher("test-pub-fwd-2", port);
-    tokio::spawn(async move { while let Ok(_) = test_eventloop2.poll().await {} });
+    tokio::spawn(async move { while test_eventloop2.poll().await.is_ok() {} });
     sleep(Duration::from_millis(500)).await;
 
     let mut post_reconnect_cmd = None;

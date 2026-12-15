@@ -59,6 +59,7 @@ impl SimTracker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_step(
         &mut self,
         date: &str,
@@ -91,6 +92,12 @@ impl SimTracker {
             day.export_kwh += kwh;
             day.energy_cost -= credit;
         }
+    }
+}
+
+impl Default for SimTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

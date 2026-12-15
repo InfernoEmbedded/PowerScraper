@@ -32,9 +32,8 @@ fn systemd_notify(state: &str) {
     };
 
     // Abstract sockets use a leading null byte instead of '@'
-    let addr = if socket_path.starts_with('@') {
-        let abstract_name = format!("\0{}", &socket_path[1..]);
-        abstract_name
+    let addr = if let Some(stripped) = socket_path.strip_prefix('@') {
+        format!("\0{}", stripped)
     } else {
         socket_path.clone()
     };
@@ -52,19 +51,32 @@ fn systemd_notify(_state: &str) {
     // No-op on non-Unix platforms
 }
 
-extern "C" fn flush_on_exit() {
-    let _ = std::panic::catch_unwind(|| {
-        println!("Process exit triggered. Flushing pending telemetry to SQLite...");
-        PowerScraper::database::flush_pending_history_to_db("config.db", None);
+/// Wait for spawned async tasks and serial meter threads to exit within `timeout`.
+async fn wait_for_handles(
+    task_handles: Vec<tokio::task::JoinHandle<()>>,
+    thread_handles: Vec<std::thread::JoinHandle<()>>,
+    timeout: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let _ = tokio::time::timeout_at(deadline, async {
+        for handle in task_handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let thread_wait = tokio::task::spawn_blocking(move || {
+        for handle in thread_handles {
+            let _ = handle.join();
+        }
     });
+    let _ = tokio::time::timeout(remaining, thread_wait).await;
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    unsafe {
-        libc::atexit(flush_on_exit);
-    }
-
     println!("Starting PowerScraper (v{})...", env!("CARGO_PKG_VERSION"));
 
     let db_path = "config.db".to_string();
@@ -101,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn Web server on dedicated thread
     let db_path_clone = db_path.clone();
     let web_cancel_clone = web_cancel_token.clone();
-    tokio::spawn(async move {
+    let web_handle = tokio::spawn(async move {
         PowerScraper::web_server::run_web_server(reload_tx, db_path_clone, web_cancel_clone).await;
     });
 
@@ -208,10 +220,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(ref cfg) => cfg.clone(),
             None => {
                 println!(
-                    "Warning: [MQTT] section not found in configuration. Defaulting to local broker at 127.0.0.1."
+                    "Warning: [MQTT] section not found in configuration. Defaulting to disabled local broker at 127.0.0.1."
                 );
                 config::MqttBrokerConfig {
-                    enabled: Some(true),
+                    enabled: Some(false),
                     broker: "127.0.0.1".to_string(),
                     port: Some(1883),
                     base_topic: Some("sensors".to_string()),
@@ -219,12 +231,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     password: None,
                     home_assistant_discovery: Some(true),
                     home_assistant_prefix: Some("homeassistant".to_string()),
+                    ..Default::default()
                 }
             }
         };
 
         // Create cancellation token for this round of tasks
         let cancel_token = tokio_util::sync::CancellationToken::new();
+        let mut task_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut thread_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
         println!("Spawning background drivers and manager tasks...");
         systemd_notify("READY=1");
@@ -252,9 +267,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mqtt_fwd =
                 forwarders::MQTTForwarder::new(mqtt_config.clone(), rx_mqtt, tx_command.clone());
             let cancel_mqtt = cancel_token.clone();
-            tokio::spawn(async move {
+            task_handles.push(tokio::spawn(async move {
                 mqtt_fwd.run(cancel_mqtt).await;
-            });
+            }));
         }
 
         // 4b. EmonCMS Forwarder
@@ -264,9 +279,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             forwarder_senders.push(tx_emon);
             let emon_fwd = forwarders::EmonCMSForwarder::new(emon_cfg.clone(), rx_emon);
             let cancel_emon = cancel_token.clone();
-            tokio::spawn(async move {
+            task_handles.push(tokio::spawn(async move {
                 emon_fwd.run(cancel_emon).await;
-            });
+            }));
         }
 
         // 4c. InfluxDB Forwarder
@@ -276,9 +291,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             forwarder_senders.push(tx_influx);
             let influx_fwd = forwarders::InfluxForwarder::new(influx_cfg.clone(), rx_influx);
             let cancel_influx = cancel_token.clone();
-            tokio::spawn(async move {
+            task_handles.push(tokio::spawn(async move {
                 influx_fwd.run(cancel_influx).await;
-            });
+            }));
         }
 
         // 5. Spawn DispatchManager
@@ -288,9 +303,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_power_manager,
         );
         let cancel_dispatch = cancel_token.clone();
-        tokio::spawn(async move {
+        task_handles.push(tokio::spawn(async move {
             dispatch_mgr.run(cancel_dispatch).await;
-        });
+        }));
 
         // 6. Spawn Solax Wifi Drivers
         if let Some(ref wifi_cfg) = config.solax_wifi {
@@ -301,7 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mqtt_clone = mqtt_config.clone();
                 let tx_telemetry = tx_driver_telemetry.clone();
                 let cancel_clone = cancel_token.clone();
-                tokio::spawn(async move {
+                task_handles.push(tokio::spawn(async move {
                     drivers::solax_wifi::run_solax_wifi_driver(
                         host_clone,
                         cfg_clone,
@@ -310,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_clone,
                     )
                     .await;
-                });
+                }));
             }
         }
 
@@ -329,7 +344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mqtt_clone = mqtt_config.clone();
                 let tx_telemetry = tx_driver_telemetry.clone();
                 let cancel_clone = cancel_token.clone();
-                tokio::spawn(async move {
+                task_handles.push(tokio::spawn(async move {
                     drivers::solax_modbus::run_solax_modbus_driver(
                         inv_clone,
                         hostname,
@@ -339,7 +354,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_clone,
                     )
                     .await;
-                });
+                }));
             }
         }
 
@@ -358,7 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mqtt_clone = mqtt_config.clone();
                 let tx_telemetry = tx_driver_telemetry.clone();
                 let cancel_clone = cancel_token.clone();
-                tokio::spawn(async move {
+                task_handles.push(tokio::spawn(async move {
                     drivers::solax_g4::run_solax_g4_driver(
                         inv_clone,
                         hostname,
@@ -368,7 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_clone,
                     )
                     .await;
-                });
+                }));
             }
         }
 
@@ -387,7 +402,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mqtt_clone = mqtt_config.clone();
                 let tx_telemetry = tx_driver_telemetry.clone();
                 let cancel_clone = cancel_token.clone();
-                tokio::spawn(async move {
+                task_handles.push(tokio::spawn(async move {
                     drivers::solax_g3::run_solax_g3_driver(
                         inv_clone,
                         hostname,
@@ -397,7 +412,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_clone,
                     )
                     .await;
-                });
+                }));
+            }
+        }
+
+        // 9b. Spawn FoxESS Modbus Drivers
+        if let Some(ref fox_cfg) = config.foxess_modbus {
+            println!("Spawning FoxESS Modbus Drivers...");
+            let hostnames = fox_cfg.hostnames.clone().unwrap_or_default();
+            for (idx, inverter) in fox_cfg.inverters.iter().enumerate() {
+                let hostname = if idx < hostnames.len() {
+                    hostnames[idx].clone()
+                } else {
+                    format!("{}:502", inverter)
+                };
+                let inv_clone = inverter.clone();
+                let cfg_clone = fox_cfg.clone();
+                let mqtt_clone = mqtt_config.clone();
+                let tx_telemetry = tx_driver_telemetry.clone();
+                let cancel_clone = cancel_token.clone();
+                task_handles.push(tokio::spawn(async move {
+                    drivers::foxess_modbus::run_foxess_modbus_driver(
+                        inv_clone,
+                        hostname,
+                        cfg_clone,
+                        mqtt_clone,
+                        tx_telemetry,
+                        cancel_clone,
+                    )
+                    .await;
+                }));
             }
         }
 
@@ -411,25 +455,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cancel_clone = cancel_token.clone();
                 let device_name = port_clone.replace("/dev/tty", "");
 
-                std::thread::Builder::new()
-                    .name(format!("sdm630-{}", device_name))
-                    .spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
+                thread_handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("sdm630-{}", device_name))
+                        .spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap();
 
-                        rt.block_on(async {
-                            drivers::sdm630::run_sdm630_driver(
-                                port_clone,
-                                cfg_clone,
-                                tx_telemetry,
-                                cancel_clone,
-                            )
-                            .await;
-                        });
-                    })
-                    .expect("Failed to spawn SDM630 driver thread");
+                            rt.block_on(async {
+                                drivers::sdm630::run_sdm630_driver(
+                                    port_clone,
+                                    cfg_clone,
+                                    tx_telemetry,
+                                    cancel_clone,
+                                )
+                                .await;
+                            });
+                        })
+                        .expect("Failed to spawn SDM630 driver thread"),
+                );
             }
         }
 
@@ -443,25 +489,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cancel_clone = cancel_token.clone();
                 let device_name = port_clone.replace("/dev/tty", "");
 
-                std::thread::Builder::new()
-                    .name(format!("dtsu666-{}", device_name))
-                    .spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
+                thread_handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("dtsu666-{}", device_name))
+                        .spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap();
 
-                        rt.block_on(async {
-                            drivers::dtsu666::run_dtsu666_driver(
-                                port_clone,
-                                cfg_clone,
-                                tx_telemetry,
-                                cancel_clone,
-                            )
-                            .await;
-                        });
-                    })
-                    .expect("Failed to spawn DTSU666 driver thread");
+                            rt.block_on(async {
+                                drivers::dtsu666::run_dtsu666_driver(
+                                    port_clone,
+                                    cfg_clone,
+                                    tx_telemetry,
+                                    cancel_clone,
+                                )
+                                .await;
+                            });
+                        })
+                        .expect("Failed to spawn DTSU666 driver thread"),
+                );
             }
         }
 
@@ -475,7 +523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mqtt_clone = mqtt_config.clone();
                     let tx_telemetry = tx_driver_telemetry.clone();
                     let cancel_clone = cancel_token.clone();
-                    tokio::spawn(async move {
+                    task_handles.push(tokio::spawn(async move {
                         drivers::mqtt_meter::run_mqtt_meter_driver(
                             name_clone,
                             dev_cfg_clone,
@@ -484,7 +532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cancel_clone,
                         )
                         .await;
-                    });
+                    }));
                 }
             }
         }
@@ -499,7 +547,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mqtt_clone = mqtt_config.clone();
                     let tx_telemetry = tx_driver_telemetry.clone();
                     let cancel_clone = cancel_token.clone();
-                    tokio::spawn(async move {
+                    task_handles.push(tokio::spawn(async move {
                         drivers::mqtt_inverter::run_mqtt_inverter_driver(
                             name_clone,
                             dev_cfg_clone,
@@ -508,7 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cancel_clone,
                         )
                         .await;
-                    });
+                    }));
                 }
             }
         }
@@ -521,7 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cancel_pm = cancel_token.clone();
             let db_path_pm = db_path.clone();
             let tx_dispatch_agg = tx_driver_telemetry.clone();
-            tokio::spawn(async move {
+            task_handles.push(tokio::spawn(async move {
                 power_manager::run_power_manager_queue_task(
                     cfg_clone,
                     mqtt_cfg_clone,
@@ -532,16 +580,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     db_path_pm,
                 )
                 .await;
-            });
+            }));
         }
 
         // Wait until reload signal or Ctrl-C shutdown
         tokio::select! {
             res = reload_rx.recv() => {
-                if let Some(_) = res {
+                if res.is_some() {
                     println!("Reload signal received. Canceling old drivers and reloading config...");
                     cancel_token.cancel();
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    wait_for_handles(task_handles, thread_handles, std::time::Duration::from_secs(3)).await;
                 } else {
                     println!("Reload channel closed.");
                     tokio::time::sleep(std::time::Duration::from_secs(99999999)).await;
@@ -552,14 +600,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 systemd_notify("STOPPING=1");
                 web_cancel_token.cancel();
                 cancel_token.cancel();
-                PowerScraper::database::flush_pending_history_to_db(&db_path, None);
-                std::process::exit(0);
+                task_handles.push(web_handle);
+                wait_for_handles(task_handles, thread_handles, std::time::Duration::from_secs(3)).await;
+                break;
             }
             _ = async {
                 #[cfg(unix)]
                 {
-                    if let Some(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok() {
-                        sig.recv().await;
+                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                        Ok(mut sig) => {
+                            sig.recv().await;
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to install SIGTERM handler: {}", e);
+                            std::future::pending::<()>().await;
+                        }
                     }
                 }
                 #[cfg(not(unix))]
@@ -571,11 +626,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 systemd_notify("STOPPING=1");
                 web_cancel_token.cancel();
                 cancel_token.cancel();
-                PowerScraper::database::flush_pending_history_to_db(&db_path, None);
-                std::process::exit(0);
+                task_handles.push(web_handle);
+                wait_for_handles(task_handles, thread_handles, std::time::Duration::from_secs(3)).await;
+                break;
             }
         }
     }
 
+    PowerScraper::database::flush_pending_history_to_db(&db_path, None);
     Ok(())
 }

@@ -8,10 +8,11 @@ Welcome to the **PowerScraper** codebase. This document guides AI agents (like y
 
 PowerScraper is a multithreaded Rust application designed to read metrics from solar inverters and energy meters, calculate battery charge/discharge commands based on configured time periods/rules, and forward metrics to monitoring platforms (EmonCMS and InfluxDB).
 
-The application is completely decoupled using an **MQTT-Only Inter-Task Communication** architecture:
-*   **Drivers ([src/drivers/](file:///home/deece/src/PowerScraper/src/drivers/))**: Independently query inverters/meters and publish raw metrics to the MQTT broker under the `{base_topic}/{device_name}/{metric}` topic structure.
-*   **Power Manager ([src/power_manager.rs](file:///home/deece/src/PowerScraper/src/power_manager.rs))**: Subscribes to status topics, tracks state, evaluates period charging logic, and publishes power rate control command payloads to `{base_topic}/{inverter_name}/command/charge_battery`.
-*   **Forwarders ([src/forwarders/mod.rs](file:///home/deece/src/PowerScraper/src/forwarders/mod.rs))**: Subscribe to metrics topics, cache them in memory, and periodically flush batches to EmonCMS and InfluxDB.
+The application decouples ingestion, control, and forwarding using an **in-memory `DispatchManager` + `mpsc` channel** pipeline:
+*   **Drivers ([src/drivers/](file:///home/deece/src/PowerScraper/src/drivers/))**: Independently query inverters/meters and send `TelemetryBatch` structs into `DispatchManager` via Tokio `mpsc` channels.
+*   **Dispatch Manager ([src/dispatch_manager.rs](file:///home/deece/src/PowerScraper/src/dispatch_manager.rs))**: Fans out telemetry to forwarders, buffers SQLite history, updates dashboard status, and forwards control-relevant metrics to `PowerManager`.
+*   **Power Manager ([src/power_manager.rs](file:///home/deece/src/PowerScraper/src/power_manager.rs))**: Tracks inverter/meter state, evaluates charging/discharging logic, emits `aggregate` batches, and publishes power rate control commands to `{base_topic}/{inverter_name}/command/charge_battery`.
+*   **Forwarders ([src/forwarders/mod.rs](file:///home/deece/src/PowerScraper/src/forwarders/mod.rs))**: Receive `TelemetryBatch` updates from `DispatchManager` and forward them to MQTT (with change detection, deadbands, and throttling), EmonCMS, and InfluxDB.
 *   **Concurreny Engine ([src/main.rs](file:///home/deece/src/PowerScraper/src/main.rs))**: Spawns Tokio tasks to run drivers, power management, and forwarder loops in parallel.
 *   **Configuration ([src/config.rs](file:///home/deece/src/PowerScraper/src/config.rs))**: Parses TOML configurations using aliases to transparently support both kebab-case (hyphens) and snake_case (underscores) naming schemes.
 

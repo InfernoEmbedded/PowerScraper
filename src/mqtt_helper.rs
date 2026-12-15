@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 pub fn create_mqtt_client(client_id: &str, config: &MqttBrokerConfig) -> (AsyncClient, EventLoop) {
     let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -219,6 +220,8 @@ pub fn build_discovery_payload(
             val_payload["state_class"] = json!("total_increasing");
 
         // 6. Apparent Energy (kVAh / VAh) - check before apparent power & voltage
+        // Note: Home Assistant has no `apparent_energy` SensorDeviceClass (and `energy` rejects VAh/kVAh),
+        // so omit `device_class` and rely on `unit_of_measurement` + `state_class`.
         } else if m_lower.contains("kvah") || m_lower.contains("vah") {
             let unit = if m_lower.contains("kvah") {
                 "kVAh"
@@ -226,7 +229,6 @@ pub fn build_discovery_payload(
                 "VAh"
             };
             val_payload["unit_of_measurement"] = json!(unit);
-            val_payload["device_class"] = json!("apparent_energy");
             val_payload["state_class"] = json!("total_increasing");
 
         // 7. Reactive Power (var / kvar) - check before apparent power & voltage
@@ -426,6 +428,13 @@ impl MqttEnqueueWrapper {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MqttQueueState> {
+        self.inner.lock().unwrap_or_else(|e| {
+            eprintln!("MqttEnqueueWrapper: mutex poisoned, recovering inner state");
+            e.into_inner()
+        })
+    }
+
     /// Enqueues an MQTT publish message.
     /// If `topic` is already present in the queue, the older queued message for that topic
     /// is dropped and replaced with the new payload and settings.
@@ -443,7 +452,7 @@ impl MqttEnqueueWrapper {
             payload,
         };
 
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.lock_state();
         if state.messages.insert(topic.clone(), msg).is_none() {
             // Topic was not previously queued; add topic to FIFO ordering queue
             state.order.push_back(topic);
@@ -453,7 +462,7 @@ impl MqttEnqueueWrapper {
 
     /// Pops the next queued message for sending.
     pub fn pop(&self) -> Option<EnqueuedMqttMessage> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.lock_state();
         while let Some(topic) = state.order.pop_front() {
             if let Some(msg) = state.messages.remove(&topic) {
                 return Some(msg);
@@ -474,7 +483,7 @@ impl MqttEnqueueWrapper {
 
     /// Returns the number of unique topics currently queued.
     pub fn len(&self) -> usize {
-        let state = self.inner.lock().unwrap();
+        let state = self.lock_state();
         state.messages.len()
     }
 
@@ -484,7 +493,7 @@ impl MqttEnqueueWrapper {
 
     /// Clears all pending messages from the queue.
     pub fn clear(&self) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.lock_state();
         state.order.clear();
         state.messages.clear();
     }
@@ -492,26 +501,40 @@ impl MqttEnqueueWrapper {
     /// Spawns a Tokio background task that continuously dequeues messages
     /// and publishes them via the provided `rumqttc::AsyncClient`.
     pub fn spawn_worker(&self, client: AsyncClient) -> tokio::task::JoinHandle<()> {
+        self.spawn_worker_with_cancel(client, CancellationToken::new())
+    }
+
+    /// Spawns a Tokio background task that continuously dequeues messages
+    /// and publishes them via the provided `rumqttc::AsyncClient`, exiting
+    /// cleanly when `cancel_token` is cancelled.
+    pub fn spawn_worker_with_cancel(
+        &self,
+        client: AsyncClient,
+        cancel_token: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let wrapper = self.clone();
         tokio::spawn(async move {
             loop {
-                let msg = wrapper.dequeue_async().await;
-                if let Err(e) = client
-                    .publish(&msg.topic, msg.qos, msg.retain, msg.payload)
-                    .await
-                {
-                    eprintln!(
-                        "MqttEnqueueWrapper worker publish error on {}: {}",
-                        msg.topic, e
-                    );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        break;
+                    }
+                    msg = wrapper.dequeue_async() => {
+                        if let Err(e) = client
+                            .publish(&msg.topic, msg.qos, msg.retain, msg.payload)
+                            .await
+                        {
+                            eprintln!(
+                                "MqttEnqueueWrapper worker publish error on {}: {}",
+                                msg.topic, e
+                            );
+                        }
+                    }
                 }
             }
         })
     }
-}
-
-pub fn publish_mqtt_message(_topic: &str, _payload: &str) {
-    // No-op or optional broadcast fallback if MQTT worker is inactive
 }
 
 #[cfg(test)]
@@ -540,6 +563,7 @@ mod tests {
             password: None,
             home_assistant_discovery: Some(true),
             home_assistant_prefix: Some("ha".to_string()),
+            ..Default::default()
         };
 
         // Voltage
@@ -640,11 +664,11 @@ mod tests {
         assert_eq!(payload["device_class"], "reactive_energy");
         assert_eq!(payload["state_class"], "total_increasing");
 
-        // Apparent Energy (VAh)
+        // Apparent Energy (VAh) - device_class omitted because HA has no apparent_energy class
         let (_, _, payload) =
             build_discovery_payload(&mqtt_config, "MainsMeter", "Total VAh", false).unwrap();
         assert_eq!(payload["unit_of_measurement"], "VAh");
-        assert_eq!(payload["device_class"], "apparent_energy");
+        assert!(payload.get("device_class").is_none());
         assert_eq!(payload["state_class"], "total_increasing");
 
         // Ampere-hours (Ah)
@@ -731,6 +755,7 @@ mod tests {
             password: None,
             home_assistant_discovery: Some(true),
             home_assistant_prefix: Some("ha".to_string()),
+            ..Default::default()
         };
 
         // Inverter charge command
@@ -780,6 +805,7 @@ mod tests {
             password: None,
             home_assistant_discovery: Some(false),
             home_assistant_prefix: None,
+            ..Default::default()
         };
         assert!(build_discovery_payload(&disabled_config, "inverter", "PV1", false).is_none());
 
@@ -793,6 +819,7 @@ mod tests {
             password: None,
             home_assistant_discovery: Some(true),
             home_assistant_prefix: None,
+            ..Default::default()
         };
         assert!(
             build_discovery_payload(&enabled_config, "power_manager", "invalid_metric", false)
@@ -823,6 +850,7 @@ mod tests {
             password: Some("pass".to_string()),
             home_assistant_discovery: Some(true),
             home_assistant_prefix: Some("ha".to_string()),
+            ..Default::default()
         };
         let (client, _eventloop) = create_mqtt_client("test_id", &config);
         // Clean cleanup - we don't start the loop, just verify instantiation

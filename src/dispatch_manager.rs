@@ -1,7 +1,34 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tokio::sync::mpsc;
+use std::sync::{LazyLock, Mutex};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+static INVERTER_COMMAND_BUS: LazyLock<Mutex<HashMap<String, watch::Sender<Option<i32>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Sends a battery charge/discharge power command (in Watts) directly in-process
+/// to the target inverter driver, decoupling local battery regulation from MQTT broker uptime.
+pub fn send_inverter_charge_command(inverter_name: &str, watts: i32) {
+    let mut bus = INVERTER_COMMAND_BUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tx = bus
+        .entry(inverter_name.to_string())
+        .or_insert_with(|| watch::channel(None).0);
+    let _ = tx.send(Some(watts));
+}
+
+/// Subscribes to in-process battery charge/discharge power commands for `inverter_name`.
+pub fn subscribe_inverter_charge_command(inverter_name: &str) -> watch::Receiver<Option<i32>> {
+    let mut bus = INVERTER_COMMAND_BUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tx = bus
+        .entry(inverter_name.to_string())
+        .or_insert_with(|| watch::channel(None).0);
+    tx.subscribe()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryBatch {
@@ -55,7 +82,12 @@ impl DispatchManager {
     async fn process_batch(&self, batch: TelemetryBatch) {
         // 1. Forward ALL telemetry metrics to all enabled forwarders (MQTT, EmonCMS, Influx)
         for sender in &self.forwarder_senders {
-            let _ = sender.try_send(batch.clone());
+            if let Err(e) = sender.try_send(batch.clone()) {
+                eprintln!(
+                    "DispatchManager: WARNING: Forwarder telemetry queue full/closed for {}: {}",
+                    batch.device_name, e
+                );
+            }
         }
 
         // 2. Buffer all telemetry in memory for SQLite telemetry history database

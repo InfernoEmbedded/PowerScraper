@@ -6,6 +6,15 @@ use tokio_modbus::prelude::Slave;
 use tokio_serial::{ClearBuffer, Parity, SerialPort, SerialStream, StopBits};
 use tokio_util::sync::CancellationToken;
 
+fn safe_duration(secs: f64, default_secs: f64) -> Duration {
+    let val = if secs.is_finite() && secs > 0.0 {
+        secs.max(0.05)
+    } else {
+        default_secs
+    };
+    Duration::from_secs_f64(val)
+}
+
 fn float32(registers: &[u16], base: usize, addr: usize) -> f32 {
     let low = registers[addr - base];
     let high = registers[addr - base + 1];
@@ -37,9 +46,9 @@ async fn connect_serial_meter(
     let builder = tokio_serial::new(port_path, config.baud)
         .parity(serial_parity)
         .stop_bits(serial_stopbits)
-        .timeout(Duration::from_secs_f64(config.timeout));
+        .timeout(safe_duration(config.timeout, 1.0));
 
-    let mut port = SerialStream::open(&builder)?;
+    let port = SerialStream::open(&builder)?;
     let _ = port.clear(ClearBuffer::All);
     let ctx = rtu::attach_slave(port, Slave(1));
     Ok(ctx)
@@ -52,9 +61,8 @@ pub async fn run_sdm630_driver(
     cancel_token: CancellationToken,
 ) {
     let device_name = port_path.replace("/dev/tty", "");
-    let poll_interval = Duration::from_secs_f64(config.poll_period);
-    let extended_poll_interval =
-        Duration::from_secs_f64(config.extended_poll_period.unwrap_or(60.0));
+    let poll_interval = safe_duration(config.poll_period, 1.0);
+    let extended_poll_interval = safe_duration(config.extended_poll_period.unwrap_or(60.0), 60.0);
     let mut last_extended_poll: Option<tokio::time::Instant> = None;
     let mut extended_poll_step: usize = 0;
     let mut ctx_opt: Option<Context> = None;
@@ -143,7 +151,7 @@ pub async fn run_sdm630_driver(
         }
 
         let ctx = ctx_opt.as_mut().unwrap();
-        let timeout_dur = Duration::from_secs_f64(config.timeout.max(1.0));
+        let timeout_dur = safe_duration(config.timeout.max(1.0), 1.0);
         let should_poll_extended = match last_extended_poll {
             None => true,
             Some(last) => last.elapsed() >= extended_poll_interval,
@@ -677,7 +685,6 @@ pub async fn run_sdm630_driver(
             }
         }
         if !numeric_metrics.is_empty() {
-            let metric_count = numeric_metrics.len();
             let batch = crate::dispatch_manager::TelemetryBatch {
                 device_name: device_name.clone(),
                 timestamp: chrono::Utc::now().timestamp(),

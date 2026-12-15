@@ -7,6 +7,10 @@ pub fn run(
     config: &SimConfig,
     progress_cb: Option<&(dyn Fn(f64, f64) + Send + Sync)>,
 ) -> SimulationResultModel {
+    if !config.battery_capacity_kwh.is_finite() || config.battery_capacity_kwh <= 0.0 {
+        return SimulationResultModel::default();
+    }
+
     let mut mpc_peaks = HashMap::new();
     let mut bat_soc = config.battery_capacity_kwh * 0.5;
     let mut tracker = SimTracker::new();
@@ -30,6 +34,15 @@ pub fn run(
         }
 
         let r = &records[i];
+        if !r.duration_hours.is_finite()
+            || r.duration_hours <= 0.0
+            || !r.solar_power_w.is_finite()
+            || !r.load_power_w.is_finite()
+            || !r.import_price_cents.is_finite()
+            || !r.export_price_cents.is_finite()
+        {
+            continue;
+        }
         let net_w = r.load_power_w - r.solar_power_w;
         let now_time = r.dt_local.time();
         let month_key = r.dt_local.format("%Y-%m").to_string();
@@ -37,34 +50,38 @@ pub fn run(
         let import_price = r.import_price_cents;
         let export_price = r.export_price_cents;
 
-        let is_demand = config.demand_window.map_or(false, |(start, end)| {
-            is_time_in_window(now_time, start, end)
-        });
+        let is_demand = config
+            .demand_window
+            .is_some_and(|(start, end)| is_time_in_window(now_time, start, end));
 
         let mut expected_solar = 0.0;
         let mut demand_needed = 0.0;
         let mut cheapest_future = Vec::new();
 
-        for j in i..records_simulated {
-            let fr = &records[j];
+        for (j, fr) in records[..records_simulated].iter().enumerate().skip(i) {
             if fr.timestamp - r.timestamp > 86400 {
                 break;
+            }
+            if !fr.duration_hours.is_finite()
+                || fr.duration_hours <= 0.0
+                || !fr.solar_power_w.is_finite()
+                || !fr.load_power_w.is_finite()
+                || !fr.import_price_cents.is_finite()
+                || !fr.export_price_cents.is_finite()
+            {
+                continue;
             }
             let ftime = fr.dt_local.time();
             let fnet = fr.load_power_w - fr.solar_power_w;
 
             if config
                 .demand_window
-                .map_or(false, |(start, end)| is_time_in_window(ftime, start, end))
+                .is_some_and(|(start, end)| is_time_in_window(ftime, start, end))
                 && fnet > 0.0
             {
                 demand_needed += (fnet / 1000.0) * fr.duration_hours;
             }
-            if config
-                .demand_window
-                .map_or(false, |(start, _)| ftime < start)
-                && fnet < 0.0
-            {
+            if config.demand_window.is_some_and(|(start, _)| ftime < start) && fnet < 0.0 {
                 expected_solar += (-fnet / 1000.0) * fr.duration_hours;
             }
             cheapest_future.push((j, fr.import_price_cents));
@@ -96,7 +113,7 @@ pub fn run(
             discharge_w = config.max_power_w.min(max_avail_discharge.max(0.0));
         } else if config
             .demand_window
-            .map_or(false, |(start, _)| now_time < start)
+            .is_some_and(|(start, _)| now_time < start)
             && (bat_soc + expected_solar * 0.95) < required_reserve
         {
             let is_cheap = if config.low_price_charge {
@@ -113,34 +130,46 @@ pub fn run(
                     let max_avail_charge = ((config.battery_capacity_kwh - bat_soc) / 0.95)
                         / r.duration_hours
                         * 1000.0;
-                    charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                    charge_w = (-net_w)
+                        .min(config.max_power_w)
+                        .min(max_avail_charge.max(0.0));
                 } else if net_w > 0.0 {
                     let available = (bat_soc - required_reserve).max(0.0);
                     let max_avail_discharge = (available * 0.95) / r.duration_hours * 1000.0;
-                    discharge_w = net_w.min(config.max_power_w).min(max_avail_discharge);
+                    discharge_w = net_w
+                        .min(config.max_power_w)
+                        .min(max_avail_discharge.max(0.0));
                 }
             }
         } else {
             if is_demand {
                 if net_w > 0.0 {
                     let max_avail_discharge = (bat_soc * 0.95) / r.duration_hours * 1000.0;
-                    discharge_w = net_w.min(config.max_power_w).min(max_avail_discharge);
+                    discharge_w = net_w
+                        .min(config.max_power_w)
+                        .min(max_avail_discharge.max(0.0));
                 } else {
                     let max_avail_charge = ((config.battery_capacity_kwh - bat_soc) / 0.95)
                         / r.duration_hours
                         * 1000.0;
-                    charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                    charge_w = (-net_w)
+                        .min(config.max_power_w)
+                        .min(max_avail_charge.max(0.0));
                 }
             } else {
                 if net_w < 0.0 {
                     let max_avail_charge = ((config.battery_capacity_kwh - bat_soc) / 0.95)
                         / r.duration_hours
                         * 1000.0;
-                    charge_w = (-net_w).min(config.max_power_w).min(max_avail_charge);
+                    charge_w = (-net_w)
+                        .min(config.max_power_w)
+                        .min(max_avail_charge.max(0.0));
                 } else if net_w > 0.0 {
                     let available = (bat_soc - required_reserve).max(0.0);
                     let max_avail_discharge = (available * 0.95) / r.duration_hours * 1000.0;
-                    discharge_w = net_w.min(config.max_power_w).min(max_avail_discharge);
+                    discharge_w = net_w
+                        .min(config.max_power_w)
+                        .min(max_avail_discharge.max(0.0));
                 }
             }
         }
